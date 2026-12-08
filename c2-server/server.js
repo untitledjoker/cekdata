@@ -13,7 +13,7 @@ const { requireAuth, ACCESS_SECRET } = require('./middleware/auth');
 
 const app = express();
 const PORT = process.env.PORT || 10000;
-const C2_PASSWORD = process.env.C2_PASSWORD || 'admin1337';
+const C2_PASSWORD = process.env.C2_PASSWORD || 'guegituloe';
 let currentC2Password = C2_PASSWORD;
 
 // 1. REQUIRED ON RENDER: Trust Render's reverse proxy for rate limiting & secure cookies
