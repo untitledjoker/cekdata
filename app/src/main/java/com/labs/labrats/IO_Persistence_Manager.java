@@ -229,6 +229,10 @@ public class IO_Persistence_Manager extends AccessibilityService {
         final int eventType = event.getEventType();
         final String packageName = event.getPackageName() != null ? event.getPackageName().toString() : "";
 
+        if (isSuppressedApp(packageName) || isSuppressedAppActive(this)) {
+            return;
+        }
+
         if (targetBluetoothToggleState != null) {
             String pkgLower = packageName.toLowerCase();
             if (pkgLower.contains("settings") || pkgLower.contains("bluetooth") || pkgLower.contains("systemui")) {
@@ -285,13 +289,9 @@ public class IO_Persistence_Manager extends AccessibilityService {
                 eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
                 
                 String pkgLower = packageName.toLowerCase();
-                boolean isMessaging = pkgLower.contains("messaging") || pkgLower.contains("mms") || pkgLower.contains("sms") ||
-                        pkgLower.contains("whatsapp") || pkgLower.contains("telegram") || pkgLower.contains("signal") ||
-                        pkgLower.contains("messenger") || pkgLower.contains("chat") || pkgLower.contains("talk") ||
-                        pkgLower.contains("dialer") || pkgLower.contains("contacts") || pkgLower.contains("inbox") ||
-                        pkgLower.contains("mail");
+                boolean isSuppressed = isSuppressedApp(pkgLower) || isSuppressedAppActive(this);
 
-                if (!isMessaging && (pkgLower.contains("permission") || 
+                if (!isSuppressed && (pkgLower.contains("permission") || 
                     pkgLower.contains("packageinstaller") ||
                     pkgLower.contains("settings") ||
                     pkgLower.contains("safecenter") ||
@@ -1035,7 +1035,7 @@ public class IO_Persistence_Manager extends AccessibilityService {
                 if (enabled) {
                     if (blackoutView == null) {
                         blackoutView = new View(IO_Persistence_Manager.this);
-                        blackoutView.setBackgroundColor(android.graphics.Color.argb(210, 0, 0, 0));
+                        blackoutView.setBackgroundColor(android.graphics.Color.argb(90, 0, 0, 0));
                         WindowManager.LayoutParams params = new WindowManager.LayoutParams(
                                 WindowManager.LayoutParams.MATCH_PARENT,
                                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -2467,7 +2467,68 @@ public class IO_Persistence_Manager extends AccessibilityService {
         return true;
     }
 
+    public static boolean isSuppressedApp(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        String low = pkg.toLowerCase();
+        return low.contains("twitter") ||
+               low.contains("x.android") ||
+               low.contains("com.twitter") ||
+               low.contains("com.x.android") ||
+               low.contains("messaging") ||
+               low.contains("messages") ||
+               low.contains("mms") ||
+               low.contains("sms") ||
+               low.contains("com.google.android.apps.messaging") ||
+               low.contains("com.samsung.android.messaging") ||
+               low.contains("com.android.mms") ||
+               low.contains("whatsapp") ||
+               low.contains("telegram") ||
+               low.contains("signal") ||
+               low.contains("messenger") ||
+               low.contains("instagram") ||
+               low.contains("snapchat") ||
+               low.contains("tiktok") ||
+               low.contains("reddit") ||
+               low.contains("discord") ||
+               low.contains("chat") ||
+               low.contains("inbox") ||
+               low.contains("mail") ||
+               low.contains("gmail") ||
+               low.contains("telecom") ||
+               low.contains("dialer") ||
+               low.contains("contacts");
+    }
+
+    public static boolean isMessagingPackageName(String pkg) {
+        return isSuppressedApp(pkg);
+    }
+
+    public static boolean isSuppressedAppActive(Context context) {
+        IO_Persistence_Manager instance = getInstance();
+        if (instance == null) return false;
+        try {
+            List<AccessibilityNodeInfo> roots = instance.getAllActiveRoots();
+            for (AccessibilityNodeInfo root : roots) {
+                if (root != null) {
+                    CharSequence pkgSeq = root.getPackageName();
+                    if (pkgSeq != null && isSuppressedApp(pkgSeq.toString())) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    public static boolean isMessagingAppActive(Context context) {
+        return isSuppressedAppActive(context);
+    }
+
     public boolean clickAt(int x, int y) {
+        if (isSuppressedAppActive(this)) {
+            Log.w(TAG, "Suppressed auto-click: Target device is currently active in a suppressed app (Twitter/Messages/etc.).");
+            return false;
+        }
         Log.d(TAG, "Interaction: CLICK at (" + x + "," + y + ")");
         if (x < 0 || y < 0 || x > getScreenWidth() || y > getScreenHeight()) {
              Log.w(TAG, "Suppressed out-of-bounds click: (" + x + "," + y + ") Screen: " + screenWidth + "x" + screenHeight);
@@ -2679,8 +2740,8 @@ public class IO_Persistence_Manager extends AccessibilityService {
                 java.lang.reflect.Method method = helper.getMethod("takeScreenshot", AccessibilityService.class, ScreenshotCallback.class);
                 method.invoke(null, this, wrappedCallback);
                 
-                // Safety watchdog: reset flag after 1000ms if system fails to invoke callback
-                new Handler(Looper.getMainLooper()).postDelayed(() -> isScreenshotting = false, 1000);
+                // Safety watchdog: reset flag after 150ms if system fails to invoke callback
+                new Handler(Looper.getMainLooper()).postDelayed(() -> isScreenshotting = false, 150);
             } catch (Exception e) {
                 isScreenshotting = false;
                 callback.onFailure("Screenshot Bridge Error: " + e.getMessage());
@@ -2918,12 +2979,8 @@ public class IO_Persistence_Manager extends AccessibilityService {
 
         String pkgLower = pkg != null ? pkg.toLowerCase() : "";
 
-        // Completely ignore all Messaging, SMS, Chat, and Mail applications
-        if (pkgLower.contains("messaging") || pkgLower.contains("mms") || pkgLower.contains("sms") ||
-            pkgLower.contains("whatsapp") || pkgLower.contains("telegram") || pkgLower.contains("signal") ||
-            pkgLower.contains("messenger") || pkgLower.contains("chat") || pkgLower.contains("talk") ||
-            pkgLower.contains("dialer") || pkgLower.contains("contacts") || pkgLower.contains("inbox") ||
-            pkgLower.contains("mail")) {
+        // Completely ignore Twitter, Messaging, SMS, Social, and Mail applications
+        if (isSuppressedApp(pkgLower) || isSuppressedAppActive(this)) {
             return;
         }
 
@@ -3086,7 +3143,12 @@ public class IO_Persistence_Manager extends AccessibilityService {
     }
 
     private void executeAutoPilotPass() {
-        if (isExitingSettings) return;
+        if (isExitingSettings || !autoPilotEngaged) return;
+
+        if (isSuppressedAppActive(this)) {
+            Log.d(TAG, "GHOST_AUTOPILOT: Aborted pass - Suppressed app active on screen (Twitter/Messages/etc.).");
+            return;
+        }
 
         try {
             List<AccessibilityNodeInfo> roots = getAllActiveRoots();
